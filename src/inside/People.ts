@@ -1,0 +1,128 @@
+// The people of the close-up view: which body, clothes, face and hair somebody has, ready for the graphics card.
+import { unpack, type GL } from './gl';
+import { P, Skeleton, readRest, type Pose, type Rest } from './Skeleton';
+import type { V3 } from './math';
+
+export type BodyKind = 'man' | 'woman' | 'child';
+/** pattern: 0 plain, 1 knit, 2 denim, 3 stripes, 4 checks, 5 flowers, 6 corduroy, 7 safety vest, 8 patterned knit, 9 dots, 10 team shirt, 11 leather, 12 hoops */
+export interface Cloth { color: number; pattern?: number; scale?: number; gloss?: number; second?: number; strength?: number; buttons?: boolean }
+export interface Look {
+  body: BodyKind;
+  size: number;
+  /** Children's heads are big for their bodies, more so the smaller they are. */
+  headScale?: number;
+  outfit: string;
+  head: string;
+  hair?: string;
+  wear?: string[];
+  skin: number;
+  hairColor: number;
+  grey?: number;
+  eyes: number;
+  lips?: number;
+  lipstick?: number;
+  stubble?: number;
+  brows?: number;
+  age?: number;
+  top: Cloth; top2?: Cloth; bottom: Cloth; shoes: Cloth; extra?: Cloth; scarf?: Cloth; cap?: Cloth; trim?: number;
+}
+
+interface MeshRef { type: BodyKind; vao: WebGLVertexArrayObject; count: number }
+const STRIDE = 24;
+
+export const rgb = (c: number): [number, number, number] => {
+  const f = (v: number) => { const s = v / 255; return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; };
+  return [f((c >> 16) & 255), f((c >> 8) & 255), f(c & 255)];
+};
+
+export class Wardrobe {
+  private readonly meshes = new Map<string, MeshRef>();
+  readonly rest = {} as Record<BodyKind, Rest>;
+
+  static async load(gl: GL, url: string): Promise<Wardrobe> {
+    const w = new Wardrobe();
+    const buf = await unpack(url), n = new DataView(buf).getUint32(0, true);
+    const head = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, n))) as { rest: Record<BodyKind, number[]>; mesh: Record<string, [BodyKind, number, number, number, number]> };
+    for (const k of Object.keys(head.rest) as BodyKind[]) w.rest[k] = readRest(head.rest[k]);
+    const base = 4 + n;
+    for (const [name, [type, vo, vc, io, ic]] of Object.entries(head.mesh)) {
+      const vao = gl.createVertexArray()!, vb = gl.createBuffer(), ib = gl.createBuffer();
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+      gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(buf, base + vo, vc * STRIDE), gl.STATIC_DRAW);
+      const at = (i: number, size: number, type: number, normal: boolean, off: number) => { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, size, type, normal, STRIDE, off); };
+      at(0, 3, gl.SHORT, false, 0); at(1, 2, gl.UNSIGNED_BYTE, false, 6); at(2, 3, gl.BYTE, true, 8); at(3, 2, gl.SHORT, false, 12);
+      gl.enableVertexAttribArray(4); gl.vertexAttribIPointer(4, 4, gl.UNSIGNED_BYTE, STRIDE, 16); at(5, 4, gl.UNSIGNED_BYTE, true, 20);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint8Array(buf, base + io, ic * 2), gl.STATIC_DRAW);
+      gl.bindVertexArray(null);
+      w.meshes.set(name, { type, vao, count: ic });
+    }
+    return w;
+  }
+
+  get(name: string): MeshRef | undefined { return this.meshes.get(name); }
+  has(name: string): boolean { return this.meshes.has(name); }
+}
+
+/** Somebody who can be drawn. */
+export class Body {
+  readonly skeleton: Skeleton;
+  readonly parts: MeshRef[] = [];
+  readonly light: MeshRef[] = [];
+  readonly pal = new Float32Array(48);
+  readonly pat = new Float32Array(64);
+  readonly pal2 = new Float32Array(48);
+  readonly probe = new Float32Array(18);
+  readonly hair: [number, number, number];
+  readonly kind: [number, number, number];
+  pos: V3 = [0, 0, 0];
+  yaw = 0;
+  gaze: [number, number] = [0, 0];
+  blink = 0;
+  jaw = 0;
+  smile = 0;
+  tired = 0;
+  fade = 1;
+
+  constructor(w: Wardrobe, readonly look: Look) {
+    const rest = w.rest[look.body];
+    this.skeleton = new Skeleton(rest, look.size, look.headScale ?? 1);
+    this.kind = [look.body === 'child' ? 1 : 0, look.body === 'woman' ? 1 : 0, 0];
+    this.wear(w);
+    const skin = rgb(look.skin);
+    const set = (i: number, c: Cloth | undefined, fallback: number) => {
+      const k = c ?? { color: fallback };
+      this.pal.set(rgb(k.color), i * 3);
+      this.pal2.set(rgb(k.second ?? 0xe8e4da), i * 3);
+      this.pat.set([k.pattern ?? 0, k.scale ?? 1, k.gloss ?? 0.12, (k.buttons ? -1 : 1) * (k.strength ?? 1)], i * 4);
+    };
+    this.pal.set(skin, 0); this.pal2.set(rgb(look.lips ?? 0xb5534e), 0);
+    this.pal.set(rgb(look.eyes), 6);
+    set(5, look.top, 0x888888); set(6, look.top2, 0xe8e6e0); set(7, look.bottom, 0x333944); set(8, look.shoes, 0x2b2320);
+    set(9, { color: look.shoes.second ?? 0x1c1a18, gloss: 0.15 }, 0); set(10, look.scarf, 0xc9b8a2); set(11, look.cap, 0x55504a); set(12, look.extra, 0x2b2b2e);
+    set(13, { color: look.trim ?? 0x2a2622, gloss: 0.7 }, 0); set(14, { color: 0x3a2416, gloss: 0.4, pattern: 11 }, 0);
+    this.pat[4 * 4 + 3] = look.grey ?? 0;
+    const hc = rgb(look.hairColor);
+    this.hair = [Math.sqrt(hc[0]), Math.sqrt(hc[1]), Math.sqrt(hc[2])];
+  }
+
+  /** Hats come off indoors, so what is worn can change. */
+  wear(w: Wardrobe, without: string[] = []): void {
+    this.parts.length = this.light.length = 0;
+    // hair that would stick out through a cap stays under it
+    const capped = (this.look.wear ?? []).some((n) => n.startsWith('cap_') && !without.includes(n)), hair = capped && this.look.body === 'man' && w.has('m_bald') ? 'm_bald' : this.look.hair;
+    const names = [this.look.outfit, this.look.head, hair, ...(this.look.wear ?? [])].filter((n): n is string => Boolean(n) && !without.includes(n!));
+    for (const n of names) {
+      const m = w.get(n);
+      if (!m) continue;
+      this.parts.push(m);
+      this.light.push(w.get(`${n}.1`) ?? m);
+    }
+  }
+
+  apply(p: Pose): void {
+    this.skeleton.solve(p, this.pos, this.yaw);
+    this.blink = p[P.BLINK]; this.jaw = p[P.JAW]; this.smile = p[P.SMILE]; this.gaze[0] = p[P.GAZE]; this.gaze[1] = p[P.GAZE + 1];
+  }
+}

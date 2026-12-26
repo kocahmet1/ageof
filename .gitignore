@@ -1,0 +1,14 @@
+# installed and built files: npm install, npm run build
+node_modules/
+dist/
+__pycache__/
+*.log
+.env*
+
+# backups and previews that only live on this computer
+*.zip
+*.patch
+/Claude outputs/
+/Frontier-figures.png
+/Siege-effects.webp
+/Village-building.webp
