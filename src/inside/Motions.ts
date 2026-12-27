@@ -20,6 +20,10 @@ export interface Moment {
   talking?: boolean;
   /** Which hand carries something while walking. */
   carry?: 'tray' | 'bag' | 'bags' | 'box' | null;
+  /** Optional 0..1 combat attack cycle phase synced to RTS attack cooldown. */
+  phase?: number;
+  /** Optional saddle height offset for mounted riders (horse vs camel). */
+  mountZ?: number;
 }
 export type Motion = (p: Pose, m: Moment) => number;
 
@@ -302,5 +306,494 @@ export const guard: Motion = (p, m) => { standing(p, m); const k = scale(m), a =
 export const kick: Motion = (p, m) => { standing(p, m); const k = scale(m), r = m.rest, f = m.t, b = bump(0, 0.28, 0.32, 0.45, f), g = bump(0.38, 0.55, 0.62, 1.0, f); p[P.HIP + 2] -= 0.05 * k; p[P.HIP_R] -= 0.16 * g; p[P.HIP_R + 2] = -0.25 * b + 0.3 * g; p[P.SPINE] += 0.16 * g; foot(p, 1, 0.02, 0.09 * k, r.ankle, [1, 0.1, 0]); foot(p, -1, (-0.05 - 0.42 * b + 0.55 * g) * k, -0.10 * k, r.ankle + (0.24 * b + 0.26 * g + 0.02) * k, [1, -0.1, 0.1], -0.1, 0.9 * b + 0.5 * g); handTo(p, 1, { ...hanging(m, 1), at: [0.18 * k, 0.45 * k, r.shoulderZ - 0.28 * k], elbow: [-0.5, 1, 0] }, b + g); handTo(p, -1, { ...hanging(m, -1), at: [-0.22 * k, -0.40 * k, r.shoulderZ - 0.33 * k], elbow: [-0.8, -1, 0.2] }, g); alive(p, m); return f < 0.47 ? 1 : 0; };
 export const cheer: Motion = (p, m) => { standing(p, m); const k = scale(m), r = m.rest, j = Math.max(0, Math.sin(m.t * 6.5)) * 0.12 * k; p[P.HIP + 2] += j; for (const s of [1, -1]) { foot(p, s, 0, s * 0.11 * k, r.ankle + j, [1, 0, 0], s * 0.1, j > 0.02 ? 0.5 : 0); hand(p, s, { at: [0.08 * k, s * 0.30 * k, r.shoulderZ + 0.38 * k + j], elbow: [0, s, 0.2], fingers: [0, s * 0.1, 1], palm: [1, 0, 0], curl: 0.85, thumb: 0.8 }); } alive(p, m); p[P.JAW] = 0.8; p[P.SMILE] = 1; return 0; };
 
-export const MOTIONS = { idle, walk, stand, sit, lean, tea, okey, paper, phone, laptop, write, eat, sofa, laugh, clapping, floorPlay, lieTV, sleep, talkStand, armsCrossed, behindBack, browse, counter, wipe, cook, callOut, hand2, wave, salute, dribble, shoot, guard, kick, cheer } as const;
+// ---------------------------------------------------------------- live RTS combat, mounts & death
+function combatStance(p: Pose, m: Moment, crouch = 0.08): number {
+  p.fill(0);
+  const r = m.rest, k = scale(m);
+  p[P.HIP + 2] = -crouch * k;
+  p[P.HIP_R] = 0.10;
+  p[P.SPINE] = 0.08;
+  p[P.CHEST] = 0.05;
+  foot(p, 1, 0.22 * k, 0.16 * k, r.ankle, [1, 0.18, 0], 0.18);
+  foot(p, -1, -0.22 * k, -0.17 * k, r.ankle, [1, -0.18, 0], -0.32);
+  return k;
+}
+
+function shieldGuard(p: Pose, m: Moment, k: number, raise = 0): void {
+  const z = m.rest.shoulderZ - (0.20 - raise * 0.12) * k;
+  hand(p, 1, {
+    at: [0.34 * k, (0.20 - raise * 0.04) * k, z],
+    elbow: [-0.25, 1, -0.5],
+    fingers: [0.65, -0.7, 0.25],
+    palm: [-0.7, -0.65, 0.1],
+    curl: 0.85,
+    thumb: 0.75,
+  });
+}
+
+/** Sword / club / greatsword diagonal combat slash. */
+export const slash: Motion = (p, m) => {
+  const k = combatStance(p, m, 0.09);
+  const r = m.rest;
+  const f = m.phase !== undefined ? clamp(m.phase) : (m.t * 1.15) % 1;
+  const wind = bump(0.0, 0.20, 0.24, 0.34, f);
+  const strike = bump(0.24, 0.42, 0.50, 0.78, f);
+  p[P.HIP_R + 2] = -0.34 * wind + 0.38 * strike;
+  p[P.CHEST + 2] = -0.28 * wind + 0.34 * strike;
+  p[P.SPINE] += 0.14 * strike - 0.06 * wind;
+  shieldGuard(p, m, k, 0.2 + 0.5 * strike);
+  const guardH: Hand = {
+    at: [0.34 * k, -0.26 * k, r.shoulderZ - 0.22 * k],
+    elbow: [-0.45, -1, -0.4],
+    fingers: [0.92, 0.22, 0.32],
+    palm: [-0.22, 0.96, 0.06],
+    curl: 0.92,
+    thumb: 0.85,
+  };
+  hand(p, -1, guardH);
+  handTo(p, -1, {
+    at: [0.06 * k, -0.44 * k, r.shoulderZ + 0.34 * k],
+    elbow: [-0.3, -1, -0.1],
+    fingers: [0.45, 0.2, 0.86],
+    palm: [-0.2, 0.95, -0.15],
+    curl: 0.94,
+    thumb: 0.85,
+    lift: 0.45,
+  }, wind);
+  handTo(p, -1, {
+    at: [0.54 * k, 0.14 * k, r.shoulderZ - 0.34 * k],
+    elbow: [0.2, -0.9, -0.35],
+    fingers: [0.92, 0.36, -0.12],
+    palm: [-0.36, 0.92, 0.05],
+    curl: 0.94,
+    thumb: 0.85,
+  }, strike);
+  alive(p, m);
+  p[P.JAW] = strike * 0.45;
+  return strike > 0.5 ? 1 : 0;
+};
+
+/** Two-handed spear / halberd thrust. */
+export const thrust: Motion = (p, m) => {
+  const k = combatStance(p, m, 0.11);
+  const r = m.rest;
+  const f = m.phase !== undefined ? clamp(m.phase) : (m.t * 1.1) % 1;
+  const pull = bump(0.0, 0.22, 0.24, 0.34, f);
+  const lunge = bump(0.24, 0.42, 0.52, 0.82, f);
+  p[P.HIP] = (0.14 * lunge - 0.06 * pull) * k;
+  p[P.HIP_R + 2] = -0.36 + 0.24 * lunge;
+  p[P.CHEST + 2] = -0.18 + 0.18 * lunge;
+  p[P.SPINE] += 0.16 * lunge;
+  const shift = (0.34 * lunge - 0.18 * pull) * k;
+  hand(p, -1, {
+    at: [0.06 * k + shift, -0.26 * k, r.shoulderZ - 0.34 * k],
+    elbow: [-0.8, -0.8, -0.3],
+    fingers: [0.15, 0.1, -0.98],
+    palm: [0.1, 0.99, 0.08],
+    curl: 0.92,
+    thumb: 0.85,
+  });
+  hand(p, 1, {
+    at: [0.46 * k + shift * 0.85, 0.06 * k, r.shoulderZ - 0.24 * k],
+    elbow: [-0.2, 1, -0.6],
+    fingers: [0.85, -0.45, 0.2],
+    palm: [-0.4, -0.85, 0.2],
+    curl: 0.9,
+    thumb: 0.8,
+  });
+  alive(p, m);
+  return lunge > 0.5 ? 1 : 0;
+};
+
+/** Archer bow draw & release (bow held upright in left hand, right hand pulls string to cheek). */
+export const bowDraw: Motion = (p, m) => {
+  const k = combatStance(p, m, 0.06);
+  const r = m.rest;
+  const f = m.phase !== undefined ? clamp(m.phase) : (m.t * 0.85) % 1;
+  const draw = smooth(0.05, 0.48, f) * (1 - smooth(0.58, 0.72, f));
+  const release = bump(0.56, 0.66, 0.72, 0.92, f);
+  p[P.HIP_R + 2] = -0.58;
+  p[P.CHEST + 2] = -0.38;
+  // Turn head forward toward target (+0.95 rad left relative to sideways chest)
+  p[P.NECK + 2] = 0.38;
+  p[P.HEAD + 2] = 0.52;
+  // Left bow arm locked straight toward target
+  hand(p, 1, {
+    at: [0.56 * k, 0.06 * k, r.shoulderZ - 0.04 * k],
+    elbow: [-0.1, 1, -0.35],
+    fingers: [0.98, -0.1, 0.05],
+    palm: [-0.1, -0.98, 0],
+    curl: 0.9,
+    thumb: 0.8,
+  });
+  // Right string hand pulls back to cheek then snaps past ear on release
+  const restR: Hand = {
+    at: [0.36 * k, -0.06 * k, r.shoulderZ - 0.08 * k],
+    elbow: [-0.4, -1, 0.1],
+    fingers: [0.9, 0.35, 0.1],
+    palm: [-0.35, 0.92, 0],
+    curl: 0.75,
+    thumb: 0.5,
+  };
+  hand(p, -1, restR);
+  handTo(p, -1, {
+    at: [0.06 * k, -0.14 * k, r.shoulderZ + 0.02 * k],
+    elbow: [-0.95, -0.75, 0.25],
+    fingers: [0.85, 0.5, 0.05],
+    palm: [-0.5, 0.85, 0],
+    curl: 0.85,
+    thumb: 0.6,
+  }, draw);
+  handTo(p, -1, {
+    at: [-0.08 * k, -0.24 * k, r.shoulderZ + 0.04 * k],
+    elbow: [-1, -0.6, 0.2],
+    fingers: [0.7, 0.6, 0.2],
+    palm: [-0.5, 0.85, 0],
+    curl: 0.25,
+    thumb: 0.2,
+  }, release);
+  alive(p, m);
+  return release > 0.4 ? 1 : 0;
+};
+
+/** Shouldered crossbow aim + bolt recoil kick. */
+export const crossbowAim: Motion = (p, m) => {
+  const k = combatStance(p, m, 0.08);
+  const r = m.rest;
+  const f = m.phase !== undefined ? clamp(m.phase) : (m.t * 0.75) % 1;
+  const kick = bump(0.08, 0.18, 0.24, 0.44, f);
+  p[P.HIP_R + 2] = -0.24;
+  p[P.CHEST] += -0.08 * kick;
+  hand(p, -1, {
+    at: [(0.22 - 0.05 * kick) * k, -0.14 * k, r.shoulderZ - (0.10 - 0.04 * kick) * k],
+    elbow: [-0.55, -0.95, -0.45],
+    fingers: [0.98, 0.1, 0.05 + 0.18 * kick],
+    palm: [-0.1, 0.99, 0],
+    curl: 0.9,
+    thumb: 0.8,
+  });
+  hand(p, 1, {
+    at: [(0.48 - 0.05 * kick) * k, 0.02 * k, r.shoulderZ - (0.11 - 0.04 * kick) * k],
+    elbow: [-0.2, 0.85, -0.8],
+    fingers: [0.95, -0.2, 0.1],
+    palm: [0, 0, 1],
+    curl: 0.65,
+    thumb: 0.5,
+  });
+  alive(p, m);
+  return kick > 0.4 ? 1 : 0;
+};
+
+/** Skirmisher overhead javelin throw. */
+export const javelinThrow: Motion = (p, m) => {
+  const k = combatStance(p, m, 0.08);
+  const r = m.rest;
+  const f = m.phase !== undefined ? clamp(m.phase) : (m.t * 0.95) % 1;
+  const cock = bump(0.0, 0.28, 0.34, 0.44, f);
+  const hurl = bump(0.36, 0.52, 0.60, 0.88, f);
+  p[P.HIP_R + 2] = -0.44 * cock + 0.36 * hurl;
+  p[P.CHEST + 2] = -0.32 * cock + 0.32 * hurl;
+  p[P.SPINE] += 0.16 * hurl - 0.08 * cock;
+  shieldGuard(p, m, k, 0.35);
+  hand(p, -1, {
+    at: [0.24 * k, -0.28 * k, r.shoulderZ + 0.08 * k],
+    elbow: [-0.5, -1, -0.2],
+    fingers: [0.98, 0.1, 0.12],
+    palm: [-0.1, 0.98, 0],
+    curl: 0.9,
+    thumb: 0.85,
+  });
+  handTo(p, -1, {
+    at: [-0.14 * k, -0.34 * k, r.shoulderZ + 0.34 * k],
+    elbow: [-0.6, -1, 0.2],
+    fingers: [0.94, 0.12, 0.28],
+    palm: [-0.1, 0.98, 0],
+    curl: 0.92,
+    thumb: 0.85,
+    lift: 0.5,
+  }, cock);
+  handTo(p, -1, {
+    at: [0.56 * k, -0.10 * k, r.shoulderZ + 0.10 * k],
+    elbow: [0.2, -0.9, -0.2],
+    fingers: [0.96, 0.18, -0.18],
+    palm: [-0.18, 0.96, 0],
+    curl: 0.35,
+    thumb: 0.3,
+  }, hurl);
+  alive(p, m);
+  return hurl > 0.45 ? 1 : 0;
+};
+
+/** Modern infantry shouldered rifle firing with crisp recoil kick. */
+export const rifleFire: Motion = (p, m) => {
+  const k = combatStance(p, m, 0.10);
+  const r = m.rest;
+  const f = m.phase !== undefined ? clamp(m.phase) : (m.t * 1.6) % 1;
+  const kick = bump(0.0, 0.12, 0.18, 0.38, f);
+  p[P.HIP_R + 2] = -0.30;
+  p[P.CHEST + 2] = -0.12;
+  p[P.HEAD] += 0.08;
+  p[P.CHEST] -= 0.05 * kick;
+  hand(p, -1, {
+    at: [(0.24 - 0.04 * kick) * k, -0.14 * k, r.shoulderZ - (0.09 - 0.03 * kick) * k],
+    elbow: [-0.5, -0.95, -0.5],
+    fingers: [0.98, 0.08, 0.04 + 0.14 * kick],
+    palm: [-0.08, 0.99, 0],
+    curl: 0.92,
+    thumb: 0.82,
+  });
+  hand(p, 1, {
+    at: [(0.50 - 0.04 * kick) * k, -0.02 * k, r.shoulderZ - (0.10 - 0.03 * kick) * k],
+    elbow: [-0.15, 0.85, -0.85],
+    fingers: [0.96, -0.15, 0.06],
+    palm: [0, 0.2, 0.98],
+    curl: 0.72,
+    thumb: 0.6,
+  });
+  alive(p, m);
+  return kick > 0.35 ? 1 : 0;
+};
+
+/** Heavy machine gunner crouched brace with rapid burst vibration. */
+export const mgFire: Motion = (p, m) => {
+  const k = combatStance(p, m, 0.22);
+  const r = m.rest;
+  const vib = Math.sin(m.t * 48) * 0.015;
+  p[P.HIP_R] = 0.22;
+  p[P.HIP_R + 2] = -0.26;
+  p[P.SPINE] = 0.16;
+  hand(p, -1, {
+    at: [(0.26 + vib) * k, -0.16 * k, r.shoulderZ - 0.20 * k + vib * 0.5],
+    elbow: [-0.55, -0.95, -0.4],
+    fingers: [0.99, 0.05, 0.03],
+    palm: [-0.05, 0.99, 0],
+    curl: 0.92,
+    thumb: 0.82,
+  });
+  hand(p, 1, {
+    at: [(0.52 + vib) * k, 0.04 * k, r.shoulderZ - 0.20 * k],
+    elbow: [-0.2, 0.9, -0.75],
+    fingers: [0.96, -0.18, 0.05],
+    palm: [0, 0.25, 0.95],
+    curl: 0.8,
+    thumb: 0.7,
+  });
+  alive(p, m);
+  return 1;
+};
+
+/** Monk raising staff aloft while healing or converting. */
+export const staffCast: Motion = (p, m) => {
+  standing(p, m);
+  const k = scale(m), r = m.rest, sw = Math.sin(m.t * 3.4);
+  hand(p, -1, {
+    at: [0.36 * k, -0.24 * k, r.shoulderZ + (0.14 + 0.05 * sw) * k],
+    elbow: [-0.2, -1, -0.4],
+    fingers: [0.75, 0.2, 0.6],
+    palm: [-0.2, 0.95, 0.1],
+    curl: 0.9,
+    thumb: 0.8,
+  });
+  hand(p, 1, {
+    at: [0.34 * k, 0.24 * k, r.shoulderZ - (0.04 - 0.04 * sw) * k],
+    elbow: [-0.3, 1, -0.5],
+    fingers: [0.9, -0.1, 0.35],
+    palm: [0.4, -0.1, 0.9],
+    curl: 0.15,
+    thumb: 0.1,
+  });
+  alive(p, m);
+  p[P.JAW] = 0.25 + 0.2 * Math.abs(sw);
+  return 0;
+};
+
+/** Villager gathering / building / self-defense overhead tool swing. */
+export const toolSwing: Motion = (p, m) => {
+  const k = combatStance(p, m, 0.08);
+  const r = m.rest;
+  const f = m.phase !== undefined ? clamp(m.phase) : (m.t * 1.35) % 1;
+  const up = bump(0.0, 0.30, 0.36, 0.50, f);
+  const chop = bump(0.42, 0.58, 0.66, 0.94, f);
+  p[P.SPINE] += -0.14 * up + 0.28 * chop;
+  p[P.CHEST] += -0.08 * up + 0.16 * chop;
+  hand(p, -1, {
+    at: [0.30 * k, -0.20 * k, r.shoulderZ - 0.22 * k],
+    elbow: [-0.4, -1, -0.4],
+    fingers: [0.92, 0.15, 0.35],
+    palm: [-0.15, 0.98, 0],
+    curl: 0.92,
+    thumb: 0.85,
+  });
+  handTo(p, -1, {
+    at: [0.14 * k, -0.22 * k, r.shoulderZ + 0.42 * k],
+    elbow: [0.1, -1, 0.1],
+    fingers: [0.4, 0.15, 0.9],
+    palm: [-0.15, 0.98, 0],
+    curl: 0.95,
+    thumb: 0.85,
+    lift: 0.5,
+  }, up);
+  handTo(p, -1, {
+    at: [0.52 * k, -0.08 * k, r.shoulderZ - 0.44 * k],
+    elbow: [-0.1, -1, -0.4],
+    fingers: [0.82, 0.15, -0.55],
+    palm: [-0.15, 0.98, 0],
+    curl: 0.95,
+    thumb: 0.85,
+  }, chop);
+  hand(p, 1, hanging(m, 1, 0.15 * chop));
+  alive(p, m);
+  return chop > 0.5 ? 1 : 0;
+};
+
+/** Tokatçı wide open-hand slap windup & strike. */
+export const slapStrike: Motion = (p, m) => {
+  const k = combatStance(p, m, 0.12);
+  const r = m.rest;
+  const f = m.phase !== undefined ? clamp(m.phase) : (m.t * 1.15) % 1;
+  const wind = bump(0.0, 0.30, 0.34, 0.44, f);
+  const hit = bump(0.36, 0.50, 0.58, 0.88, f);
+  p[P.HIP_R + 2] = -0.55 * wind + 0.52 * hit;
+  p[P.CHEST + 2] = -0.42 * wind + 0.45 * hit;
+  hand(p, 1, { at: [0.24 * k, 0.34 * k, r.shoulderZ - 0.24 * k], elbow: [-0.4, 1, -0.4], fingers: [0.8, -0.3, 0.4], palm: [0.3, -0.9, 0], curl: 0.5 });
+  hand(p, -1, hanging(m, -1, 0.1));
+  handTo(p, -1, {
+    at: [-0.08 * k, -0.56 * k, r.shoulderZ + 0.04 * k],
+    elbow: [-0.5, -1, -0.1],
+    fingers: [0.2, -0.96, 0.12],
+    palm: [0.95, 0.2, 0.1],
+    curl: 0.05,
+    thumb: 0.05,
+  }, wind);
+  handTo(p, -1, {
+    at: [0.54 * k, 0.26 * k, r.shoulderZ + 0.02 * k],
+    elbow: [0.3, -0.9, -0.2],
+    fingers: [0.7, 0.7, 0.08],
+    palm: [-0.7, 0.7, 0],
+    curl: 0.06,
+    thumb: 0.05,
+  }, hit);
+  alive(p, m);
+  p[P.JAW] = hit * 0.75;
+  return hit > 0.5 ? 1 : 0;
+};
+
+/** Seated riding base pose for cavalry & camel riders. */
+function mountedBase(p: Pose, m: Moment): number {
+  p.fill(0);
+  const r = m.rest, k = scale(m), spd = m.speed ?? 0;
+  const gallop = clamp(spd / 4.5, 0, 1);
+  const bounce = gallop > 0.08 ? Math.sin(m.t * (7.5 + gallop * 5.0) + m.seed) * 0.045 * gallop : Math.sin(m.t * 1.8 + m.seed) * 0.008;
+  const saddleZ = (m.mountZ ?? 1.48) / m.size;
+  const hipZ = saddleZ + 0.04 * k + bounce;
+  p[P.HIP] = -0.04 * k;
+  p[P.HIP + 2] = hipZ - r.hip;
+  p[P.HIP_R] = 0.08 + 0.16 * gallop;
+  p[P.SPINE] = 0.06 + 0.12 * gallop;
+  p[P.CHEST] = 0.04;
+  for (const s of [1, -1]) {
+    foot(p, s, 0.08 * k, s * 0.36 * k, hipZ - 0.64 * k, [0.75, s * 0.65, 0.1], s * 0.25, 0.28);
+  }
+  return k;
+}
+
+/** Mounted riding & galloping pose. */
+export const rideIdle: Motion = (p, m) => {
+  const k = mountedBase(p, m);
+  const r = m.rest, z = r.shoulderZ + p[P.HIP + 2] - 0.22 * k;
+  // Left hand holds reins / shield forward; right hand holds weapon at ready
+  hand(p, 1, { at: [0.38 * k, 0.14 * k, z], elbow: [-0.35, 1, -0.5], fingers: [0.85, -0.4, -0.15], palm: [-0.4, -0.88, 0], curl: 0.85, thumb: 0.75 });
+  hand(p, -1, { at: [0.28 * k, -0.28 * k, z + 0.04 * k], elbow: [-0.45, -1, -0.4], fingers: [0.9, 0.2, 0.35], palm: [-0.2, 0.96, 0.05], curl: 0.9, thumb: 0.85 });
+  alive(p, m);
+  return 0;
+};
+
+/** Cavalry sword / scimitar slash from horseback. */
+export const rideSlash: Motion = (p, m) => {
+  const k = mountedBase(p, m);
+  const r = m.rest, z = r.shoulderZ + p[P.HIP + 2];
+  const f = m.phase !== undefined ? clamp(m.phase) : (m.t * 1.15) % 1;
+  const wind = bump(0.0, 0.22, 0.26, 0.36, f);
+  const strike = bump(0.26, 0.44, 0.54, 0.82, f);
+  p[P.CHEST + 2] = -0.35 * wind + 0.42 * strike;
+  p[P.SPINE] += 0.18 * strike;
+  hand(p, 1, { at: [0.38 * k, 0.18 * k, z - 0.20 * k], elbow: [-0.3, 1, -0.5], fingers: [0.7, -0.65, 0.2], palm: [-0.65, -0.7, 0.1], curl: 0.85, thumb: 0.75 });
+  hand(p, -1, { at: [0.30 * k, -0.30 * k, z - 0.18 * k], elbow: [-0.45, -1, -0.4], fingers: [0.9, 0.2, 0.35], palm: [-0.2, 0.96, 0.05], curl: 0.92, thumb: 0.85 });
+  handTo(p, -1, { at: [0.06 * k, -0.44 * k, z + 0.38 * k], elbow: [-0.2, -1, 0.0], fingers: [0.4, 0.2, 0.88], palm: [-0.2, 0.95, -0.1], curl: 0.94, thumb: 0.85, lift: 0.5 }, wind);
+  handTo(p, -1, { at: [0.54 * k, -0.10 * k, z - 0.36 * k], elbow: [0.2, -0.9, -0.3], fingers: [0.92, 0.25, -0.25], palm: [-0.25, 0.95, 0], curl: 0.94, thumb: 0.85 }, strike);
+  alive(p, m);
+  return strike > 0.5 ? 1 : 0;
+};
+
+/** Horse archer drawing & loosing bow from horseback. */
+export const rideBow: Motion = (p, m) => {
+  const k = mountedBase(p, m);
+  const r = m.rest, z = r.shoulderZ + p[P.HIP + 2];
+  const f = m.phase !== undefined ? clamp(m.phase) : (m.t * 0.9) % 1;
+  const draw = smooth(0.05, 0.48, f) * (1 - smooth(0.58, 0.72, f));
+  p[P.CHEST + 2] = -0.35;
+  p[P.NECK + 2] = 0.25;
+  p[P.HEAD + 2] = 0.32;
+  hand(p, 1, { at: [0.56 * k, 0.06 * k, z - 0.04 * k], elbow: [-0.1, 1, -0.3], fingers: [0.98, -0.1, 0.05], palm: [-0.1, -0.98, 0], curl: 0.9, thumb: 0.8 });
+  hand(p, -1, { at: [0.34 * k, -0.06 * k, z - 0.06 * k], elbow: [-0.4, -1, 0.1], fingers: [0.9, 0.35, 0.1], palm: [-0.35, 0.92, 0], curl: 0.75, thumb: 0.5 });
+  handTo(p, -1, { at: [0.06 * k, -0.16 * k, z + 0.02 * k], elbow: [-0.95, -0.75, 0.25], fingers: [0.85, 0.5, 0.05], palm: [-0.5, 0.85, 0], curl: 0.85, thumb: 0.6 }, draw);
+  alive(p, m);
+  return 0;
+};
+
+/** Brief combat stagger when struck by a weapon or arrow. */
+export const hitFlinch: Motion = (p, m) => {
+  combatStance(p, m, 0.07);
+  const a = bump(0.0, 0.08, 0.14, 0.34, m.t);
+  p[P.SPINE] -= 0.26 * a;
+  p[P.CHEST] -= 0.18 * a;
+  p[P.HEAD] -= 0.22 * a;
+  hand(p, 1, hanging(m, 1, -0.25 * a));
+  hand(p, -1, hanging(m, -1, -0.25 * a));
+  alive(p, m);
+  p[P.JAW] = a * 0.5;
+  return 0;
+};
+
+/** Dramatic collapse onto the ground upon death (settles flat by 0.65s). */
+export const dieFall: Motion = (p, m) => {
+  p.fill(0);
+  const r = m.rest, k = scale(m);
+  const u = smooth(0, 0.65, m.t);
+  const groundH = 0.13 * k;
+  p[P.HIP + 2] = lerp(-0.04 * k, groundH - r.hip, u * u);
+  p[P.HIP] = -0.35 * k * u;
+  p[P.HIP_R] = lerp(0.05, -1.52, u);
+  p[P.SPINE] = lerp(0.05, 0.06, u);
+  p[P.NECK] = lerp(0, 0.14, u);
+  p[P.HEAD + 2] = (dice(m.seed, 19) - 0.5) * 0.9 * u;
+  for (const s of [1, -1]) {
+    const legOut = (r.thigh + r.shin) * 0.95;
+    foot(
+      p,
+      s,
+      lerp(0, legOut * 0.92, u),
+      s * lerp(0.11, 0.18, u) * k,
+      lerp(r.ankle, groundH * 0.85, u),
+      [0.15, s * 0.35, 1],
+      s * 0.35 * u,
+      lerp(0, -1.25, u),
+    );
+    hand(p, s, {
+      at: [lerp(0.05, -0.28 + s * 0.08, u) * k, s * lerp(0.24, 0.42, u) * k, lerp(r.shoulderZ - 0.55 * k, groundH * 0.9, u)],
+      elbow: [-0.3, s, -0.2],
+      fingers: [0.3, s * 0.85, -0.2],
+      palm: [0, 0, -1],
+      curl: 0.3,
+    });
+  }
+  p[P.BLINK] = smooth(0.15, 0.45, m.t);
+  return u;
+};
+
+export const MOTIONS = {
+  idle, walk, stand, sit, lean, tea, okey, paper, phone, laptop, write, eat, sofa, laugh, clapping, floorPlay, lieTV, sleep,
+  talkStand, armsCrossed, behindBack, browse, counter, wipe, cook, callOut, hand2, wave, salute, dribble, shoot, guard, kick, cheer,
+  slash, thrust, bowDraw, crossbowAim, javelinThrow, rifleFire, mgFire, staffCast, toolSwing, slapStrike, rideIdle, rideSlash, rideBow, hitFlinch, dieFall,
+} as const;
 export type MotionName = keyof typeof MOTIONS;
