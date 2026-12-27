@@ -1175,6 +1175,10 @@ export class HUD {
     const vilIds = villagers.map((v) => v.id);
 
     const isTurkiye = civ === 'turkiye';
+    // The HUD receives key events before the map. Leave Z for entering the
+    // live city as one worker, even when Repair is currently unavailable.
+    const slot10Key = isTurkiye && this.engine.config.townOrigin && villagers.length === 1 &&
+      mode.kind === 'normal' ? 'U' : 'Z';
     this.setCaption(
       this.cmdTitleEl,
       isTurkiye
@@ -1245,7 +1249,7 @@ export class HUD {
       specs[entry.slot] = {
         id: `build_${effectiveType}`,
         label: bName,
-        hotkey: entry.hotkey,
+        hotkey: entry.hotkey === 'Z' ? slot10Key : entry.hotkey,
         iconImg: this.getBuildingSprite(effectiveType, civ),
         badge,
         badgeVariant,
@@ -1253,7 +1257,7 @@ export class HUD {
         active: isPlacing,
         tooltip: {
           title: isTurkiye ? `İnşa Et: ${bName}` : `Build ${bName}`,
-          hotkey: entry.hotkey,
+          hotkey: entry.hotkey === 'Z' ? slot10Key : entry.hotkey,
           cost,
           description: bDesc,
           stats,
@@ -1272,12 +1276,12 @@ export class HUD {
       specs[10] = {
         id: 'vil_repair',
         label: 'Repair',
-        hotkey: 'Z',
+        hotkey: slot10Key,
         iconSvg: SVG_ICONS.repair,
         disabled: !damagedTarget,
         tooltip: {
           title: 'Repair Building',
-          hotkey: 'Z',
+          hotkey: slot10Key,
           description: damagedTarget
             ? `Send selected Villagers to repair nearest damaged ${BUILDINGS[damagedTarget.type].name}. (Right-click any damaged building to target it directly.)`
             : 'No friendly buildings currently need repair. Right-click a damaged building to repair it.',

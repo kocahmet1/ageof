@@ -1,3 +1,4 @@
+import { nearShadowMatrix, shadowMap } from './Shadows';
 // Draws one place seen from close by: the room, its things and its people.
 import { Program, type GL } from './gl';
 import { DEPTH_FS, DEPTH_MAN_VS, DEPTH_ROOM_VS, MAN_FS, MAN_VS, ROOM_FS, ROOM_VS } from './shaders';
@@ -64,7 +65,9 @@ export class Stage {
   private readonly pMan: Program;
   private readonly dRoom: Program;
   private readonly dMan: Program;
-  private readonly shadow: { fb: WebGLFramebuffer; tex: WebGLTexture; size: number };
+  private readonly shadow: ReturnType<typeof shadowMap>;
+  private closeMap?: ReturnType<typeof shadowMap>;
+  private closeView?: M4;
   private readonly under: { fb: WebGLFramebuffer; tex: WebGLTexture; size: number };
   width = 1; height = 1;
 
@@ -76,17 +79,7 @@ export class Stage {
     this.pMan = new Program(gl, MAN_VS, MAN_FS);
     this.dRoom = new Program(gl, DEPTH_ROOM_VS, DEPTH_FS);
     this.dMan = new Program(gl, DEPTH_MAN_VS, DEPTH_FS);
-    // shadow of the key light
-    const tex = gl.createTexture()!, fb = gl.createFramebuffer()!;
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, shadowSize, shadowSize);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
-    for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, gl.LINEAR);
-    for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, tex, 0);
-    gl.drawBuffers([gl.NONE]);
-    this.shadow = { fb, tex, size: shadowSize };
+    this.shadow = shadowMap(gl, shadowSize);
     // how low people and chairs hang over the floor
     const t2 = gl.createTexture()!, f2 = gl.createFramebuffer()!, rb = gl.createRenderbuffer(), n = 512;
     gl.bindTexture(gl.TEXTURE_2D, t2);
@@ -155,6 +148,7 @@ export class Stage {
       street?.shadow(km, lens.eye);
       gl.disable(gl.POLYGON_OFFSET_FILL);
     }
+    this.nearShadows(lens, light, Boolean(street && enhance), view => street!.shadow(view, lens.eye, true));
     // 2. seen from under the floor: what stands close above it
     const { min, max } = this.bounds, cx = (min[0] + max[0]) / 2, cy = (min[1] + max[1]) / 2, hx = (max[0] - min[0]) / 2 + 0.4, hy = (max[1] - min[1]) / 2 + 0.4;
     if (!street) {
@@ -167,8 +161,7 @@ export class Stage {
       this.depth(up, false, true);
     }
     // 3. the picture
-    if (enhance) (this.optics ??= new Optics(gl)).begin(W, H);
-    else gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.beginScene(enhance);
     gl.viewport(0, 0, W, H);
     gl.clearColor(light.sky[0], light.sky[1], light.sky[2], 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -180,7 +173,7 @@ export class Stage {
     gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D_ARRAY, street ? null : this.heights);
     gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, street ? null : this.pano);
     gl.activeTexture(gl.TEXTURE0);
-    const common = (p: Program) => p.use().m4('uView', this.view).v3('uEye', lens.eye).f('uFirstPerson', lens.firstPerson ? 1 : 0).v4('uKey', light.key).v3('uKeyCol', light.color).m4('uKeyMat', km)
+    const common = (p: Program) => this.bindShadows(p.use()).m4('uView', this.view).v3('uEye', lens.eye).f('uFirstPerson', lens.firstPerson ? 1 : 0).v4('uKey', light.key).v3('uKeyCol', light.color).m4('uKeyMat', km)
       .v4('uKeyMap', [1 / this.shadow.size, light.soft, light.strength, light.reach]).i('uShadow', 0).v4s('uWalls[0]', this.planes).f('uExposure', light.exposure).v3('uGrade', light.grade);
     street?.draw(common, lens, W / H);
     const r = common(this.pRoom).i('uTex', 1).i('uScreen', 2).i('uUnder', 3).v4('uUnderBox', [cx - hx, cy - hy, 0.5 / hx, 0.5 / hy]).v2('uMix', light.day, light.night)
@@ -203,24 +196,7 @@ export class Stage {
     }
     for (const t of this.things) thing(t, false);
     gl.disable(gl.CULL_FACE);
-    const m = common(this.pMan);
-    const forward = norm(sub(lens.at, lens.eye)), half = Math.tan(lens.fov / 2);
-    const cosine = Math.cos(Math.atan(half * Math.hypot(1, W / H)));
-    for (const b of this.people) {
-      if (b === lens.viewer) continue; // Still casts a shadow in first person.
-      const delta = sub(b.pos, lens.eye);
-      delta[2] += 1;
-      const dist = Math.hypot(...delta);
-      // Keep the full shadow pass, even for people behind the camera.
-      if (dot(forward, delta) + 1.7 < cosine * dist) continue;
-      const s = b.skeleton, k = b.look, far = dist * half > 7.5;
-      b.kind[2] = b.smile;
-      m.v4s('uBone[0]', s.rows).v4('uFace', [s.rest.eye, s.rest.headSize, b.blink, b.jaw]).v3('uKind', b.kind).v3s('uProbe[0]', b.probe).v3s('uPal[0]', b.pal).v4s('uPat[0]', b.pat).v3s('uPal2[0]', b.pal2)
-        .v4('uGaze', [b.gaze[0], b.gaze[1], 1, b.tired]).v4('uPaint', [k.stubble ?? 0, k.brows ?? 1, k.lipstick ?? 0, k.age ?? 0]).v3('uHair', b.hair).f('uFade', b.fade);
-      if (b.fade < 0.99) { gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); }
-      for (const q of far ? b.light : b.parts) { gl.bindVertexArray(q.vao); gl.drawElements(gl.TRIANGLES, q.count, gl.UNSIGNED_SHORT, 0); }
-      if (b.fade < 0.99) gl.disable(gl.BLEND);
-    }
+    this.renderPeople(lens, common(this.pMan));
     // 4. glass, last
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -235,7 +211,16 @@ export class Stage {
     gl.depthMask(true);
     gl.disable(gl.BLEND);
     gl.bindVertexArray(null);
-    if (enhance) this.optics!.finish(lens.fov, Boolean(street));
+    if (enhance) this.finishScene(lens, Boolean(street));
+  }
+
+  beginScene(enhance: boolean): void {
+    if (enhance) (this.optics ??= new Optics(this.gl)).begin(this.width, this.height);
+    else this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, null);
+  }
+
+  finishScene(lens: Lens, outside: boolean, near = NEAR, far = FAR): void {
+    this.optics?.finish(lens.fov, outside, !!lens.firstPerson, near, far);
   }
 
   /** Is this wall, with all that hangs on it, seen from its front? */
@@ -257,10 +242,93 @@ export class Stage {
       gl.bindVertexArray(t.mesh.vao);
       gl.drawElements(gl.TRIANGLES, t.mesh.count, gl.UNSIGNED_INT, 0);
     }
+    this.drawPeopleDepth(view);
+  }
+
+  nearShadows(lens: Lens, light: Light, enabled: boolean, draw: (view: M4) => void): void {
+    const gl = this.gl;
+    this.closeView = undefined;
+    if (enabled && light.strength > .05 && light.key[3] === 0) {
+      const map = this.closeMap ??= shadowMap(gl, 1536);
+      const [x,y,z] = light.key;
+      this.closeView = nearShadowMatrix(lens.eye, lens.at, [x,y,z], map.size);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, map.fb);
+      gl.viewport(0, 0, map.size, map.size);
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.disable(gl.CULL_FACE);
+      gl.enable(gl.POLYGON_OFFSET_FILL);
+      gl.polygonOffset(1.25, 2);
+      draw(this.closeView);
+      this.drawPeopleDepth(this.closeView, lens.eye);
+      gl.disable(gl.POLYGON_OFFSET_FILL);
+    }
+    gl.activeTexture(gl.TEXTURE15);
+    gl.bindTexture(gl.TEXTURE_2D, this.closeView ? this.closeMap!.tex : this.shadow.tex);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
+  bindShadows(p: Program): Program {
+    if (this.closeView) p.m4('uNearMat', this.closeView);
+    return p.i('uNearShadow', 15).f('uNearStep', this.closeView ? 1 / this.closeMap!.size : 0);
+  }
+
+  /** Exposes the shared shadow framebuffer for the 3D city renderer. */
+  get shadowTarget(): { fb: WebGLFramebuffer; tex: WebGLTexture; size: number } {
+    return this.shadow;
+  }
+
+  /** Renders all actors in stage.people into the currently bound depth shadow framebuffer. */
+  drawPeopleDepth(view: M4, eye?: V3): void {
+    const gl = this.gl;
     const m = this.dMan.use().m4('uView', view);
     for (const b of this.people) {
+      const d = eye ? Math.hypot(b.pos[0]-eye[0], b.pos[1]-eye[1]) : Infinity;
+      if (eye && d > 12) continue;
       m.v4s('uBone[0]', b.skeleton.rows);
-      for (const q of b.light) { gl.bindVertexArray(q.vao); gl.drawElements(gl.TRIANGLES, q.count, gl.UNSIGNED_SHORT, 0); }
+      for (const q of d < 6 ? b.parts : b.light) { gl.bindVertexArray(q.vao); gl.drawElements(gl.TRIANGLES, q.count, gl.UNSIGNED_SHORT, 0); }
+    }
+    gl.bindVertexArray(null);
+  }
+
+  /** Renders all actors in stage.people with the full skeletal PBR shader against the active shadow map. */
+  drawPeople(lens: Lens, light: Light, km: M4): void {
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.shadow.tex);
+    gl.disable(gl.CULL_FACE);
+    this.planes.fill(0);
+    const m = this.bindShadows(this.pMan.use()).m4('uView', this.view).v3('uEye', lens.eye).v4('uKey', light.key).v3('uKeyCol', light.color).m4('uKeyMat', km)
+      .v4('uKeyMap', [1 / this.shadow.size, light.soft, light.strength, light.reach]).i('uShadow', 0).v4s('uWalls[0]', this.planes).f('uExposure', light.exposure).v3('uGrade', light.grade);
+    m.f('uFirstPerson', lens.firstPerson ? 1 : 0);
+    this.renderPeople(lens, m);
+    gl.bindVertexArray(null);
+  }
+
+  private renderPeople(lens: Lens, m: Program): void {
+    const gl = this.gl;
+    if (this.people.length) {
+      const { skin, cloth } = this.people[0].wardrobe;
+      gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, skin);
+      gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, cloth);
+      gl.activeTexture(gl.TEXTURE0);
+    }
+    m.i('uSkin', 6).i('uCloth', 7);
+    const forward = norm(sub(lens.at, lens.eye)), half = Math.tan(lens.fov / 2);
+    const cosine = Math.cos(Math.atan(half * Math.hypot(1, this.width / this.height)));
+    for (const b of this.people) {
+      if (b === lens.viewer) continue; // Still casts a shadow in first person.
+      const delta = sub(b.pos, lens.eye);
+      delta[2] += 1;
+      const dist = Math.hypot(...delta);
+      // Keep the full shadow pass, even for people behind the camera.
+      if (dot(forward, delta) + 1.7 < cosine * dist) continue;
+      const s = b.skeleton, k = b.look, far = dist * half > 7.5;
+      b.kind[2] = b.smile;
+      m.v4s('uBone[0]', s.rows).v4('uFace', [s.rest.eye, s.rest.headSize, b.blink, b.jaw]).v3('uKind', b.kind).v3s('uProbe[0]', b.probe).v3s('uPal[0]', b.pal).v4s('uPat[0]', b.pat).v3s('uPal2[0]', b.pal2)
+        .v4('uGaze', [b.gaze[0], b.gaze[1], 1, b.tired]).v4('uPaint', [k.stubble ?? 0, k.brows ?? 1, k.lipstick ?? 0, k.age ?? 0]).v3('uHair', b.hair).f('uFade', b.fade);
+      if (b.fade < 0.99) { gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); }
+      for (const q of far ? b.light : b.parts) { gl.bindVertexArray(q.vao); gl.drawElements(gl.TRIANGLES, q.count, gl.UNSIGNED_SHORT, 0); }
+      if (b.fade < 0.99) gl.disable(gl.BLEND);
     }
   }
 

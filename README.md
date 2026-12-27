@@ -18,24 +18,31 @@ run `npm run build` again, because `Play.cmd` plays the built game in `dist`.
 
 ## Walking around the Turkish town
 
-Start as Türkiye with the town already built. Point at a street and keep zooming in, or centre the camera
-over the town and press **F2**. The street view follows the simulation. You can watch the workers and
-townspeople while walking freely. Leave with **Esc**, **F2** or the mouse wheel to return to the map
-at your new position.
+Start as Türkiye with the town already built. Select a worker and press **Z** to control that
+worker in the live city. You can also use the **3D Sokak** button or keep zooming in over the town.
+With one worker selected in Türkiye, **U** activates Repair or the water tower on the corresponding tab.
+The match continues while you explore. Use **E** near a door to go inside. Walk back through the
+door to return to the street. The strategy map also lets you send a worker directly to a place.
+To explore an interior without a worker, choose **İçeri bak**, press **F**, and move with **WASD**.
 
-To walk as a worker inside a place, select the worker on the map and right-click the destination.
-During a visit, use **F**, **Göz hizası** or zoom all the way in. Press **F** again to return to the
-outside camera. With no worker selected, the first-person camera can explore the place on its own.
+For a free walk, centre the map over town and press **F2**. Press **F2** again or scroll out to
+return to the map at the new position.
 
 | Control | Action |
 | --- | --- |
 | W / A / S / D | Walk relative to the camera |
 | Hold Shift | Move faster |
-| Drag the mouse or use arrow keys | Look around |
-| Esc | Return to the strategy map |
+| Drag the mouse | Look around |
+| F | Switch between first and third person in the live city or during a visit |
+| E | Interact with a nearby door or person in the live city |
+| G | Call for help from nearby troops in the live city |
+| R | Take control of a nearby worker or switch to a surviving worker after death |
+| Esc | Release the pointer or return to the strategy map |
 
 The close-up views need WebGL 2. High quality keeps the full detail setting. Auto adjusts resolution
-to frame rate and Low skips the extra lighting pass. Turn off camera shake to remove walking sway.
+to frame rate and Low skips the extra lighting and focus passes. The system setting for reduced
+motion disables close-up focus blur. See the [material credits](public/assets/inside/materials/CREDITS.md)
+for the sky, surface, skin and fabric sources.
 
 ## Working on it
 

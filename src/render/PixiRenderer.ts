@@ -21,7 +21,7 @@ import { TownLife } from './TownLife';
 import { TownScenery } from './TownScenery';
 import { setSunBearing } from './HeightField';
 import { openPlaceAt, placesOf } from '../town/Places';
-import { isTownMatch, nextSkin, plotOf, skinOffset } from '../town/Town';
+import { TOWN_PLAN, isTownMatch, nextSkin, plotOf, skinOffset } from '../town/Town';
 import { VillageRoadLayer } from './VillageRoads';
 import { SIM_DT } from '../core/types';
 import { formationTargets } from '../sim/Formation';
@@ -188,6 +188,8 @@ export class PixiRenderer implements IPixiRenderer {
   private lastClickScreenX = 0;
   private lastClickScreenY = 0;
   private lastClickUnitType: string | null = null;
+
+  private zoomInCharge = 0;
 
   private initialized = false;
   private destroyed = false;
@@ -1987,13 +1989,38 @@ export class PixiRenderer implements IPixiRenderer {
       const { sx, sy } = this.getCanvasPointerCoords(canvas, e);
       const worldPt = this.screenToWorld(sx, sy);
 
-      if (e.deltaY < 0 && this.targetZoom === MAX_ZOOM && street(worldPt.x, worldPt.y)) return;
       this.zoomAnchorScreenX = sx;
       this.zoomAnchorScreenY = sy;
       this.zoomAnchorWorldX = worldPt.x;
       this.zoomAnchorWorldY = worldPt.y;
 
       const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+      const origin = this.engine?.config.townOrigin;
+      if (
+        e.deltaY < 0 &&
+        origin &&
+        this.mode.kind === 'normal' &&
+        !this.callbacks.isModalOpen?.() &&
+        this.targetZoom >= MAX_ZOOM * 0.96 &&
+        this.zoom >= MAX_ZOOM * 0.86
+      ) {
+        const tile = screenToTile(worldPt.x, worldPt.y, (x, y) => this.terrain.getElevationAt(x, y));
+        const inCity =
+          tile.x >= origin.x - 12 &&
+          tile.y >= origin.y - 12 &&
+          tile.x <= origin.x + TOWN_PLAN.size + 12 &&
+          tile.y <= origin.y + TOWN_PLAN.size + 12;
+        if (inCity) {
+          this.zoomInCharge++;
+          if (this.zoomInCharge >= 2) {
+            this.zoomInCharge = 0;
+            this.triggerZoomIntoCity(tile.x, tile.y);
+            return;
+          }
+        }
+      } else {
+        this.zoomInCharge = 0;
+      }
       this.targetZoom = clamp(this.targetZoom * factor, this.minZoom, MAX_ZOOM);
     };
 
@@ -2027,6 +2054,33 @@ export class PixiRenderer implements IPixiRenderer {
         } else if (this.selectedIds.length > 0) {
           this.setSelection([]);
         }
+        return;
+      }
+
+      // Quick zoom-in into 3D street view (Z) when in the Turkish city
+      if (
+        !e.defaultPrevented &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        e.code === 'KeyZ' &&
+        this.mode.kind === 'normal' &&
+        this.engine?.config.townOrigin &&
+        !this.callbacks.isModalOpen?.()
+      ) {
+        e.preventDefault();
+        const origin = this.engine.config.townOrigin;
+        const vp = this.getViewport();
+        const inCity =
+          vp.centerTileX >= origin.x - 12 &&
+          vp.centerTileY >= origin.y - 12 &&
+          vp.centerTileX <= origin.x + TOWN_PLAN.size + 12 &&
+          vp.centerTileY <= origin.y + TOWN_PLAN.size + 12;
+        this.triggerZoomIntoCity(
+          inCity ? vp.centerTileX : origin.x + 68,
+          inCity ? vp.centerTileY : origin.y + 68,
+          true,
+        );
         return;
       }
 
@@ -2183,6 +2237,62 @@ export class PixiRenderer implements IPixiRenderer {
       this.lastNotifiedTileY = iy;
       this.callbacks.onHoverTileChange?.(ix, iy);
     }
+  }
+
+  private triggerZoomIntoCity(tileX: number, tileY: number, preferSelected = false): void {
+    const engine = this.engine;
+    if (!engine || !this.callbacks.onZoomIntoCity) return;
+
+    let targetX = tileX;
+    let targetY = tileY;
+    let unitId: number | null = null;
+
+    // 1. If a single living, non-garrisoned human villager is selected (and either requested or nearby), drive that worker.
+    if (this.selectedIds.length === 1) {
+      const sel = engine.units.get(this.selectedIds[0]);
+      if (
+        sel &&
+        sel.ownerId === engine.humanPlayerId &&
+        sel.type === 'villager' &&
+        sel.hp > 0 &&
+        sel.garrisonedInId === null &&
+        !sel.visit?.inside &&
+        (preferSelected || Math.hypot(sel.x - tileX, sel.y - tileY) <= 14)
+      ) {
+        unitId = sel.id;
+        targetX = sel.x;
+        targetY = sel.y;
+      }
+    }
+
+    // 2. Otherwise, bind to the closest friendly villager within 5.5 tiles of the zoom cursor so you step directly into their shoes.
+    if (unitId === null) {
+      let bestDist = preferSelected ? 8.0 : 5.5;
+      for (const u of engine.units.values()) {
+        if (
+          u.ownerId !== engine.humanPlayerId ||
+          u.type !== 'villager' ||
+          u.hp <= 0 ||
+          u.garrisonedInId !== null ||
+          u.visit?.inside
+        ) {
+          continue;
+        }
+        const d = Math.hypot(u.x - tileX, u.y - tileY);
+        if (d < bestDist) {
+          bestDist = d;
+          unitId = u.id;
+          targetX = u.x;
+          targetY = u.y;
+        }
+      }
+    }
+
+    this.followId = null;
+    this.keysDown.clear();
+    this.zoomAnchorScreenX = null;
+    this.zoomAnchorScreenY = null;
+    this.callbacks.onZoomIntoCity({ tileX: targetX, tileY: targetY, unitId });
   }
 
   // ============================================================================

@@ -32,6 +32,8 @@ export interface RendererCallbacks {
   onStreet?: (tx: number, ty: number) => void;
   /** Somebody clicked a place that can be entered. worker: the one who is to go there, if one was selected. */
   onPlaces?: (places: readonly TownPlace[], worker: number | null, screenX: number, screenY: number) => void;
+  /** The player zoomed past max RTS zoom inside the city (or pressed street-view hotkey) to enter 3D city control. */
+  onZoomIntoCity?: (at: { tileX: number; tileY: number; unitId: number | null }) => void;
   /** The player took the camera back while it was following a worker. */
   onFollowEnd?: () => void;
   onSelectionChange?: (selectedIds: number[]) => void;

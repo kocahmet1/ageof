@@ -1,5 +1,5 @@
 // The people of the close-up view: which body, clothes, face and hair somebody has, ready for the graphics card.
-import { unpack, type GL } from './gl';
+import { unpack, texture, type GL } from './gl';
 import { B, P, Skeleton, readRest, type Pose, type Rest } from './Skeleton';
 import type { V3 } from './math';
 
@@ -50,9 +50,15 @@ export class Wardrobe {
   private readonly meshes = new Map<string, MeshRef>();
   readonly rest = {} as Record<BodyKind, Rest>;
 
+  skin!: WebGLTexture;
+  cloth!: WebGLTexture;
+
   static async load(gl: GL, url: string): Promise<Wardrobe> {
     const w = new Wardrobe();
-    const buf = await unpack(url), n = new DataView(buf).getUint32(0, true);
+    const [buf, skin, cloth] = await Promise.all([unpack(url),
+      texture(gl, './assets/inside/materials/skin.webp'), texture(gl, './assets/inside/materials/cloth.webp')]);
+    w.skin = skin; w.cloth = cloth;
+    const n = new DataView(buf).getUint32(0, true);
     const head = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, n))) as { rest: Record<BodyKind, number[]>; mesh: Record<string, [BodyKind, number, number, number, number]> };
     for (const k of Object.keys(head.rest) as BodyKind[]) w.rest[k] = readRest(head.rest[k]);
     const base = 4 + n;
@@ -96,7 +102,8 @@ export class Body {
   tired = 0;
   fade = 1;
 
-  constructor(w: Wardrobe, readonly look: Look) {
+  constructor(readonly wardrobe: Wardrobe, readonly look: Look) {
+    const w = wardrobe;
     const rest = w.rest[look.body];
     this.skeleton = new Skeleton(rest, look.size, look.headScale ?? 1);
     this.kind = [look.body === 'child' ? 1 : 0, look.body === 'woman' ? 1 : 0, 0];
