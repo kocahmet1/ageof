@@ -1,3 +1,5 @@
+import { SHADOWS } from './Shadows';
+import { SKY_LIGHT, SURFACE_DETAIL, REFLECTIONS } from './Exterior';
 // WebGL2 shaders for the continuous 3D city view: atmospheric sky dome, 26 procedural
 // Anatolian town materials, textured 16-tile town ground, flowing stream water, and shadow depth.
 
@@ -31,7 +33,6 @@ uniform vec3 uSunDir;
 uniform vec3 uSunCol;
 uniform mat4 uKeyMat;
 uniform vec4 uKeyMap;         // invShadowSize, softness, strength, unused
-uniform highp sampler2DShadow uShadow;
 uniform vec3 uSkyTop;
 uniform vec3 uSkyHor;
 uniform vec3 uGroundAmb;
@@ -50,23 +51,7 @@ vec3 hemiAmbient(vec3 n){
   return mix(uGroundAmb, sky, smoothstep(0.0, 1.0, up));
 }
 
-float shadowAt(vec3 p, vec3 n){
-  if (uKeyMap.z < 0.01) return 1.0;
-  vec4 q = uKeyMat * vec4(p + n * 0.06, 1.0);
-  vec3 c = q.xyz / q.w * 0.5 + 0.5;
-  if (c.z >= 0.999 || c.x <= 0.002 || c.y <= 0.002 || c.x >= 0.998 || c.y >= 0.998) return 1.0;
-  float edge = smoothstep(0.002, 0.06, min(min(c.x, 1.0 - c.x), min(c.y, 1.0 - c.y)));
-  float a = grain(gl_FragCoord.xy) * 6.2831853, s = 0.0;
-  vec2 rot = vec2(cos(a), sin(a));
-  for (int i = 0; i < 8; i++) {
-    float k = sqrt((float(i) + 0.5) / 8.0), t = float(i) * 2.3999632;
-    vec2 o = vec2(cos(t), sin(t)) * k;
-    o = vec2(o.x * rot.x - o.y * rot.y, o.x * rot.y + o.y * rot.x);
-    s += texture(uShadow, vec3(c.xy + o * uKeyMap.x * uKeyMap.y, c.z - 0.0014));
-  }
-  return mix(1.0, s / 8.0, uKeyMap.z * edge);
-}
-
+${SHADOWS}
 vec3 streetLamps(vec3 p, vec3 n){
   if (uNight < 0.04 || uLampCount <= 0) return vec3(0.0);
   vec3 sum = vec3(0.0);
@@ -111,32 +96,12 @@ ${COMMON}
 uniform vec3 uCamF, uCamR, uCamU;
 uniform float uTanHalf, uAspect, uTime, uNight, uWarm, uExposure;
 uniform vec3 uSunDir, uSkyTop, uSkyHor, uGroundAmb, uGrade;
+${SKY_LIGHT}
 
 void main(){
   vec3 d = normalize(uCamF + uCamR * (vNdc.x * uTanHalf * uAspect) + uCamU * (vNdc.y * uTanHalf));
-  float z = max(d.z, 0.0);
-  vec3 c = mix(uSkyHor, uSkyTop, pow(z, 0.52));
-  if (d.z < 0.0) c = mix(uSkyHor, uGroundAmb * 0.75, smoothstep(0.0, -0.25, d.z));
-
-  // Sun glow & disc during daytime/sunset
-  float sunVis = clamp(1.0 - uNight * 1.15, 0.0, 1.0);
-  if (sunVis > 0.01 && uSunDir.z > -0.12) {
-    float ca = max(dot(d, uSunDir), 0.0);
-    vec3 haloCol = mix(vec3(1.0, 0.88, 0.68), vec3(1.0, 0.56, 0.25), uWarm);
-    c += haloCol * (0.38 * pow(ca, 5.0) + 1.1 * pow(ca, 48.0)) * sunVis;
-    c += vec3(1.0, 0.95, 0.84) * (14.0 * smoothstep(0.9982, 0.9994, ca)) * sunVis;
-  }
-
-  // Soft drifting Anatolian clouds
-  if (d.z > 0.035) {
-    vec2 cp = d.xy / (d.z + 0.14) * 1.45 + vec2(uTime * 0.0055, uTime * 0.0022);
-    float n1 = fbm2(cp);
-    float n2 = fbm2(cp * 2.1 - vec2(4.2, 1.7));
-    float cl = smoothstep(0.47, 0.78, n1 * 0.7 + n2 * 0.3) * smoothstep(0.035, 0.22, d.z);
-    vec3 clDay = mix(vec3(0.96, 0.96, 0.94), vec3(1.0, 0.72, 0.48), uWarm * 0.85);
-    vec3 clCol = mix(clDay, vec3(0.06, 0.08, 0.13), uNight);
-    c = mix(c, clCol, cl * mix(0.62, 0.32, uNight));
-  }
+  vec3 c = mix(uSkyHor,sky(d,uSunDir),smoothstep(-.04,.145,d.z));
+  c = mix(c,uGroundAmb*.75,1.-smoothstep(-.23,0.,d.z));
 
   // Stars & moon at night
   if (uNight > 0.28 && d.z > 0.04) {
@@ -191,6 +156,12 @@ void main(){
     wp.x += sin(ph) * 0.045 * sway;
     wp.y += cos(ph * 0.83 + 1.1) * 0.035 * sway;
   }
+  // The fountain jets use the fabric material in the source mesh.
+  if (int(aMeta.x * 255. + .5) == 15 && length(aInstPos.xy-vec2(-1.,-3.)) < .5) {
+    float r = length(lp.xy);
+    float q = clamp(r < 1. ? r/.75 : (3.52-r)/1.9,0.,1.);
+    wp.z += .17*q*(1.-q)*sin(uTime*3.7 + wp.x*.8 + wp.y*.4 - q*3.);
+  }
   vec3 wn = vec3(aNor.x * cy - aNor.y * sy, aNor.x * sy + aNor.y * cy, aNor.z);
   vP = wp;
   vN = wn;
@@ -213,6 +184,9 @@ out vec4 oC;
 ${COMMON}
 ${CITY_LIGHT}
 
+${SKY_LIGHT}
+${REFLECTIONS}
+${SURFACE_DETAIL}
 uniform sampler2D uAtlas;
 uniform float uTime;
 
@@ -225,7 +199,7 @@ void main(){
   vec3 ng = n;
   vec3 v = normalize(uEye - vP);
   float dist = length(uEye - vP);
-  float near = smoothstep(55.0, 12.0, dist);
+  float near = 1.-smoothstep(12.,55.,dist);
 
   vec3 c = vCol.rgb * vCol.rgb;
   float par = vCol.a;
@@ -233,6 +207,7 @@ void main(){
   float ao = vMeta.z;
   float lit = vMeta.w;
   vec2 uv = vUV;
+  vec3 dx = dFdx(vP), dy = dFdy(vP);
 
   float F0 = 0.03;
   float rough = 0.78;
@@ -297,7 +272,8 @@ void main(){
     // GLASS (windows with curtains, sky reflections & warm night glow)
     vec3 dk = vec3(0.022, 0.030, 0.038);
     if (par > 0.02) {
-      float fold = 0.82 + 0.18 * sin(uv.x * 28.0 + vnoise(uv * 2.5) * 3.0);
+      float parallax = dot(v.xy,vec2(n.y,-n.x))*.13/max(.26,abs(dot(n,v)));
+      float fold = .63 + .22*sin((uv.x-parallax)*34. + vnoise(uv*2.5)*3.);
       c = mix(dk, c * fold * 0.72, par * 0.75);
     } else {
       c = dk;
@@ -317,6 +293,14 @@ void main(){
     float dust = vnoise(vP.xy * 2.2 + sd * 31.0);
     c = mix(c, vec3(0.24, 0.21, 0.17), par * 0.22 * dust);
   } else if (mat == 8 || mat == 19 || mat == 23) {
+    if (mat == 8) {
+      float x = abs(uv.x-.5);
+      float edge = sqrt(max(0.,uv.y*(1.-uv.y))) * (.85-.51*uv.y) + .027*sin(uv.y*58.+sd*6.);
+      if (x > mix(edge,.5*(1.-uv.y),smoothstep(7.,36.,dist))) discard;
+      c *= (.48 + .34*sd) * (1.+.32*exp(-x*115.) + .13*smoothstep(.89,.99,cos((uv.y-x*.66)*55.)));
+      n = normalize(n + vec3(.15*sign(uv.x-.5),.08*sin(uv.y*4.),0.));
+      ao *= .5+.5*smoothstep(-.5,.95,n.z);
+    }
     // LEAF (8), GRASS (19), STRAW (23)
     float var = 0.80 + 0.38 * hash2(floor(vP.xy * 4.0) + sd * 27.0);
     c *= mix(1.0, var, 0.55);
@@ -350,6 +334,21 @@ void main(){
     vec3 st = c * (0.80 + 0.36 * hh) * (0.90 + 0.18 * vnoise(uv * 3.2));
     if (fv < 0.06 || fu < 0.04) st *= 0.56;
     c = mix(c * 0.9, st, near);
+  } else if (mat == 14) {
+    vec2 xy = vP.xy;
+    float ripple = vnoise(xy*4.3+uTime*vec2(.85,.36))-.5;
+    float wave = vnoise(xy*8.1-uTime*vec2(.73,1.2))-.5;
+    n = normalize(vec3(.18*ripple, .16*wave, 1.));
+    ng = vec3(0.,0.,1.);
+    rough = .16;
+    c = vec3(.021,.115,.128) * (.88+.45*wave);
+  } else if (mat == 15 && length(vP.xy-vec2(-1.,-3.)) < 4.) {
+    float r = length(vP.xy-vec2(-1.,-3.));
+    float flow = r < 1. ? r/.75 : (3.52-r)/1.9;
+    float spray = vnoise(vec2(11.*vP.x, (flow-uTime*1.12)*16.));
+    c = vec3(.24,.45,.51)*(.42+spray);
+    emissive = sky(reflect(-v,n),uSunDir)*(.17+.43*spray);
+    rough = .24;
   } else if (mat == 15) {
     // FABRIC (striped market awnings & laundry)
     if (par > 0.01) {
@@ -386,6 +385,21 @@ void main(){
     emissive += max(c, vec3(0.85, 0.72, 0.42)) * e * 3.8;
   }
 
+  if (near > .01 && (mat == 1 || mat == 2 || mat == 3 || mat == 4 || mat == 9 ||
+      mat == 11 || mat == 13 || mat == 17 || mat == 21 || mat == 24)) {
+    vec2 wall = vec2(dot(vP.xy,abs(n.yx)),vP.z);
+    vec2 q = abs(n.z) > .6 ? vP.xy : wall;
+    bool roof = mat == 3 && abs(n.z) > .45;
+    vec3 cover = roof ? vec3(q*.47,6.) : mat == 21 ? vec3(uv*vec2(.97,.63),5.) :
+      mat == 9 ? vec3(uv*vec2(.79,1.15),4.) : (mat == 11 || mat == 13) ? vec3(q*.31,7.) :
+      (mat == 1 || mat == 24) ? vec3(q*.54,2.) : vec3(q*.44,3.);
+    float gloss = 1.-rough;
+    detail(cover,dx,dy,c,n,gloss,(roof || mat == 9 || mat == 21 ? .86 : .60)*near,near*.86);
+    rough = clamp(1.-gloss,.27,.97);
+    float damp = 1.-smoothstep(.025,.44+.35*vnoise(wall),vP.z);
+    c *= 1.-damp*.28;
+  }
+
   // Construction top cut highlight
   if (vClipZ > 0.0 && vP.z > vClipZ - 0.14) {
     c = mix(c, vec3(0.45, 0.42, 0.38), 0.7);
@@ -399,7 +413,7 @@ void main(){
     // Warm sunlit translucency through leaves, flags, and market awnings
     sunDiff += uSunCol * max(-ndl, 0.0) * trans * (0.45 + 0.55 * sh);
   }
-  vec3 amb = hemiAmbient(n) * ao;
+  vec3 amb = hemiAmbient(n) * ao * mix(.73,1.,uNight);
   vec3 lampLight = streetLamps(vP, n);
   vec3 col = c * (amb + sunDiff + lampLight);
 
@@ -414,7 +428,18 @@ void main(){
   float fr = F0 + (1.0 - F0) * pow(1.0 - max(dot(n, v), 0.0), 5.0);
   vec3 refl = reflect(-v, n);
   vec3 env = mix(uGroundAmb, mix(uSkyHor, uSkyTop, pow(max(refl.z, 0.0), 0.6)), smoothstep(-0.1, 0.2, refl.z));
-  col += env * fr * (1.0 - rough) * 0.85;
+  if (mat == 6 || mat == 7 || mat == 18 || mat == 20 || mat == 14) {
+    vec3 r = refl;
+    if (mat == 14) {
+      r.xy += .09*vec2(sin(vP.y*18.+uTime),sin(vP.x*15.-uTime*2.));
+      col *= .70;
+      fr = .11 + .82*fr;
+      rough = .17;
+    }
+    env = reflected(normalize(r),vP.z,1.+rough*5.,uSunDir);
+    if (mat == 6) fr += .09;
+  }
+  col += env * fr * (1.0 - rough) * .85;
   col += emissive;
 
   col = applyFog(col, vP);
@@ -443,6 +468,7 @@ out vec4 oC;
 ${COMMON}
 ${CITY_LIGHT}
 
+${SURFACE_DETAIL}
 uniform sampler2DArray uGround; // 16 layers = 4x4 of g_i_j.webp covering [-150, +149.2]m
 uniform sampler2D uMeadow;      // m_grass.webp for countryside skirt beyond [-150, +149.2]m
 uniform vec4 uCars[6];          // xy = headlight pos, zw = forward dir (night pools)
@@ -472,14 +498,15 @@ void main(){
     al = mix(meadow, townG, smoothstep(0.0, 4.5, rim));
   }
 
-  // Subtle close-up surface grain so pavements & asphalt look crisp at eye height
-  float dist = length(uEye - vP);
-  float close = smoothstep(24.0, 2.5, dist);
-  if (close > 0.01) {
-    float gr1 = vnoise(vP.xy * 7.5) - 0.5;
-    float gr2 = vnoise(vP.xy * 26.0) - 0.5;
-    al *= 1.0 + (gr1 * 0.09 + gr2 * 0.06) * close;
-  }
+  vec3 ng = n;
+  vec2 xy = vP.xy;
+  bool paved = xy.x > -40. && xy.x < 26. && xy.y > -35. && xy.y < 15.2;
+  bool asphalt = abs(xy.y-22.) < 4.18 || abs(xy.x-32.) < 3.46 ||
+                   abs(xy.x+46.)<2.34 || abs(xy.y+39.)<2.28;
+  vec3 surface = paved ? vec3(xy*.25,0.) : asphalt ? vec3(xy/5.8,1.) : vec3(xy/3.4,3.);
+  float gloss = paved ? .11 : .055;
+  detail(surface,dFdx(vP),dFdy(vP),al,n,gloss,paved ? .92 : .72,.92);
+  al *= .84 + .11*vnoise(xy*.74) + .08*vnoise(xy*.21);
 
   // Darken wet stream bed slightly where terrain dips below z = -0.15
   if (vP.z < -0.08) {
@@ -488,8 +515,8 @@ void main(){
 
   // Baked g_i_j already has moderate daytime brightness (~0.6-0.9); keep albedo balanced with live sun+shadows
   float ndl = max(dot(n, uSunDir), 0.0);
-  float sh = shadowAt(vP, n);
-  vec3 amb = hemiAmbient(n);
+  float sh = shadowAt(vP, ng);
+  vec3 amb = hemiAmbient(n)*.67;
   vec3 lampLight = streetLamps(vP, n);
 
   // Moving car headlights on the road at night
@@ -528,6 +555,8 @@ in vec3 vP;
 out vec4 oC;
 ${COMMON}
 ${CITY_LIGHT}
+${SKY_LIGHT}
+${REFLECTIONS}
 uniform float uTime;
 
 void main(){
@@ -539,7 +568,7 @@ void main(){
   float fr = 0.04 + 0.96 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
   vec3 base = mix(vec3(0.04, 0.075, 0.07), vec3(0.09, 0.13, 0.10), a1);
   vec3 refl = reflect(-v, n);
-  vec3 skyR = mix(uSkyHor, uSkyTop, pow(max(refl.z, 0.0), 0.55));
+  vec3 skyR = reflected(refl,vP.z,2.4,uSunDir);
   vec3 h = normalize(uSunDir + v);
   float spec = pow(max(dot(n, h), 0.0), 180.0) * 1.8 * (1.0 - uNight);
   vec3 col = mix(base * (hemiAmbient(n) + uSunCol * 0.35), skyR, clamp(fr * 1.15, 0.12, 0.88)) + uSunCol * spec;

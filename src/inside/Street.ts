@@ -3,9 +3,11 @@
 import type { IGameEngine } from '../core/contracts';
 import { sunHeightAt } from '../sim/DayCycle';
 import { METRES_PER_TILE as M, TOWN_SKINS, wallJoints } from '../town/Town';
-import { passerBy, person, workerPerson } from './Folk';
+import { passerBy, workerPerson } from './Folk';
+import { Exterior } from './Exterior';
+import { animateGuest, guest, type Guest } from './Guests';
 import { Actor } from './Live';
-import { Program, unpack, type GL } from './gl';
+import { Program, unpack, texture, type GL } from './gl';
 import { clamp, cross, lerp, mul, norm, sub, turn, type M4, type V3 } from './math';
 import type { Wardrobe } from './People';
 import type { Lens, Light, Stage } from './Stage';
@@ -15,7 +17,6 @@ import { nearestGround, walkStep, WalkCamera } from './Walk';
 type Model = [first: number, vertices: number, radius: number, height: number];
 type Instance = [key: string, x: number, y: number, scale: number];
 type Block = [left: number, bottom: number, right: number, top: number];
-type Guest = [x: number, y: number, yaw: number, kind: string, seated: boolean];
 interface District {
   models: Record<string, Model>;
   instances: Instance[];
@@ -28,20 +29,6 @@ const BASE = './assets/inside/street';
 const DEPTH = `#version 300 es
 precision highp float;
 void main() {}`;
-
-async function texture(gl: GL, name: string): Promise<WebGLTexture> {
-  const res = await fetch(name);
-  if (!res.ok) throw Error(name);
-  const bmp = await createImageBitmap(await res.blob(), { colorSpaceConversion: 'none' });
-  const tex = gl.createTexture()!;
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
-  gl.generateMipmap(gl.TEXTURE_2D);
-  const an = gl.getExtension('EXT_texture_filter_anisotropic');
-  if (an) gl.texParameterf(gl.TEXTURE_2D, an.TEXTURE_MAX_ANISOTROPY_EXT, 4);
-  bmp.close();
-  return tex;
-}
 
 export class Street {
   private readonly sky: Program;
@@ -64,14 +51,14 @@ export class Street {
   private hour = 0;
 
   static async load(gl: GL): Promise<Street> {
-    const [buf, ground, signs, surface] = await Promise.all([
-      unpack(BASE + '/town.bin.gz'), texture(gl, BASE + '/ground.webp'),
+    const [buf, exterior, ...textures] = await Promise.all([
+      unpack(BASE + '/town.bin.gz'), Exterior.load(gl), texture(gl, BASE + '/ground.webp'),
       texture(gl, BASE + '/signs.webp'), texture(gl, './assets/inside/tex/beton.webp'),
     ]);
-    return new Street(gl, buf, [ground, signs, surface]);
+    return new Street(gl, buf, textures, exterior);
   }
 
-  private constructor(private gl: GL, buf: ArrayBuffer, private textures: WebGLTexture[]) {
+  private constructor(private gl: GL, buf: ArrayBuffer, private textures: WebGLTexture[], private exterior: Exterior) {
     this.sky = new Program(gl, SKY_VS, SKY_FS);
     this.city = new Program(gl, STREET_VS, STREET_FS);
     this.depth = new Program(gl, STREET_VS, DEPTH);
@@ -202,12 +189,13 @@ export class Street {
       for (let i=0; i<8; i++) this.lights.set(this.lamps[i], i*3);
     }
     const h = sunHeightAt(hour), warm = (1 - h) ** 2;
-    const dir = norm([-.92 + (hour-11)*.16,-.62,.15+.97*h]);
+    const azimuth = -2.55 + (hour - 11) * .219, elevation = .035 + .82*h;
+    const dir: V3 = [Math.cos(azimuth)*Math.cos(elevation),Math.sin(azimuth)*Math.cos(elevation),Math.sin(elevation)];
     light.key = [...dir, 0];
-    light.color = [lerp(1.64,.086,night), lerp(1.43-.52*warm,.11,night),lerp(1.14-.74*warm,.22,night)];
+    light.color = [lerp(1.82,.06,night), lerp(1.63-.91*warm,.08,night),lerp(1.39-1.21*warm,.15,night)];
     light.soft = 1.48; light.strength = 1;
-    light.exposure = lerp(.625,.89,night);
-    light.grade = [1.03,.99,.96];
+    light.exposure = lerp(.57,.97,night);
+    light.grade = [1.015,1.,.985];
     // Centre the shadow frustum on the viewer, in steps to reduce shimmer.
     const cx = Math.round(cam.x), cy = Math.round(cam.y);
     stage.bounds = { min: [cx-19,cy-19,-1], max: [cx+19,cy+19,20] };
@@ -238,23 +226,11 @@ export class Street {
     }
     for (const id of this.people.keys()) if (!seen.has(id)) this.people.delete(id);
     this.guests.forEach((spot, i) => {
-      const [x, y, yaw, kind, seated] = spot.place;
+      const [x, y] = spot.place;
       const d = Math.hypot(x-cam.x, y-cam.y);
       if (d > 36) return;
-      if (!spot.actor) {
-        const age = kind === 'amca' || kind === 'teyze' ? 61 + i%13 : 26 + i%26;
-        const who = person('street/' + i, kind === 'teyze', age, seated ? 'citizen' : 'seller');
-        const a = spot.actor = new Actor(who, wardrobe, false);
-        a.x = x; a.y = y; a.yaw = yaw;
-        if (seated) a.set('sit', { seat: spot.seat, table: .73, edge: .32 });
-        else a.set('talkStand');
-      }
-      const a = spot.actor;
-      if (d < 2.6) {
-        a.gaze = [cam.x, cam.y, cam.z]; a.gazeUntil = this.time + .4;
-      }
-      if ((this.time + a.who.seed) % 11 < 2) a.talkUntil = this.time + .25;
-      a.act(this.time, step);
+      const a = spot.actor ??= guest(wardrobe, 'street/' + i, i, spot.place, spot.seat);
+      animateGuest(a, d, [cam.x,cam.y,cam.z], this.time, step);
       this.drawPerson(stage, a, d, 36);
     });
   }
@@ -279,8 +255,8 @@ export class Street {
     if (a.body.fade > 0) stage.people.push(a.body);
   }
 
-  shadow(view: M4, eye: V3): void {
-    this.models(this.depth.use().m4('uView', view), eye);
+  shadow(view: M4, eye: V3, close = false): void {
+    this.models(this.depth.use().m4('uView', view), eye, undefined, 0, close ? 13 : 36);
   }
 
   draw(common: (p: Program) => Program, lens: Lens, aspect: number): void {
@@ -288,21 +264,23 @@ export class Street {
     gl.disable(gl.CULL_FACE);
     gl.disable(gl.DEPTH_TEST);
     const f = norm(sub(lens.at, lens.eye)), right = norm(cross(f, [0,0,1])), t = Math.tan(lens.fov/2);
-    common(this.sky).v3('uForward', f).v3('uRight',mul(right,t*aspect)).v3('uUp',mul(cross(right,f),t))
-      .f('uNight',this.night).f('uTime',this.time);
+    this.textures.forEach((tex,i) => {
+      gl.activeTexture(gl.TEXTURE6+i);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+    });
+    this.exterior.bind();
+    const sky = (p: Program) => this.exterior.uniforms(common(p)).f('uNight',this.night);
+    sky(this.sky).v3('uForward', f).v3('uRight',mul(right,t*aspect)).v3('uUp',mul(cross(right,f),t))
+      .f('uTime',this.time);
     gl.bindVertexArray(null);
     gl.drawArrays(gl.TRIANGLES,0,3);
     gl.enable(gl.DEPTH_TEST);
-    this.textures.forEach((tex,i) => {
-      gl.activeTexture(gl.TEXTURE6+i);
-      gl.bindTexture(gl.TEXTURE_2D,tex);
-    });
-    gl.activeTexture(gl.TEXTURE0);
-    const p = common(this.city).i('uRoad',6).i('uSigns',7).i('uSurface',8).f('uNight',this.night).f('uHour',this.hour).v3s('uLampPos[0]',this.lights);
+    const p = sky(this.city).i('uRoad',6).i('uSigns',7).i('uSurface',8)
+      .f('uHour',this.hour).v3s('uLampPos[0]',this.lights);
     this.models(p, lens.eye, norm(sub(lens.at,lens.eye)), Math.cos(Math.atan(t*Math.hypot(1,aspect))));
   }
 
-  private models(p: Program, eye: V3, f?: V3, cosine=0): void {
+  private models(p: Program, eye: V3, f?: V3, cosine=0, shadowRange=36): void {
     const gl = this.gl;
     gl.bindVertexArray(this.vao);
     p.f('uTime',this.time);
@@ -313,7 +291,7 @@ export class Street {
     const draw = ([key,x,y,s]: Instance) => {
       const [first,n,r,h] = this.district.models[key];
       const dx=x-eye[0], dy=y-eye[1], dz=h*s*.5-eye[2], d=Math.hypot(dx,dy);
-      if (d-r*s > (f ? 116 : 36)) return;
+      if (d-r*s > (f ? 116 : shadowRange)) return;
       if (d > 66 && h < 10 && n > 5000) return;
       if (d > 45 && h < 3) return;
       if (f && dx*f[0]+dy*f[1]+dz*f[2] + Math.hypot(r,h*.5)*s < cosine*Math.hypot(d,dz)) return;

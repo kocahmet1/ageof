@@ -163,7 +163,7 @@ export class VisitUI {
     let ty = origin.y + 68;
     if (ids.length === 1) {
       const u = engine.units.get(ids[0]);
-      if (u && u.ownerId === engine.humanPlayerId && u.type === 'villager' && u.hp > 0 && u.garrisonedInId === null) {
+      if (u && u.ownerId === engine.humanPlayerId && u.type === 'villager' && u.hp > 0 && u.garrisonedInId === null && !u.visit?.inside) {
         unitId = u.id;
         tx = u.x;
         ty = u.y;

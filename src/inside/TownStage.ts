@@ -39,9 +39,13 @@ import {
   buildingCityAnchor,
   cityGroundZ,
   decodeNavBitmap,
+  fillOutdoorProbe,
   type CityTraffic,
   type TownOrigin,
 } from './cityMath';
+import { animateGuest, guest, type Guest } from './Guests';
+import type { Actor } from './Live';
+import { Exterior } from './Exterior';
 import { CombatRenderer } from './CombatRenderer';
 
 export interface MeshSpan {
@@ -65,6 +69,7 @@ export interface Town3DHeader {
   buildings: Record<string, BuildingMeshSpan>;
   chunks: ChunkSpan[];
   libs: Record<string, MeshSpan>;
+  guests: Record<string, Guest[]>;
   insts: Array<[string, number, number, number, number, number, string?]>;
   lamps: Array<[number, number, number, number, number, number, number]>;
   stream: Array<[number, number]>;
@@ -95,6 +100,7 @@ interface DrawBatch {
   cy: number;
   radius: number;
   castShadow: boolean;
+  nearCount?: number;
 }
 
 const TOWN_STRIDE = 32;
@@ -125,7 +131,7 @@ export function computeTownAtmosphere(hour: number, night: number): TownAtmosphe
   const warm = low * (1 - night);
   const dayAmt = Math.pow(Math.max(0, 1 - night * 1.05), 1.35);
 
-  const daySun: V3 = [lerp(2.75, 2.95, warm), lerp(2.45, 1.55, warm), lerp(1.98, 0.78, warm)];
+  const daySun: V3 = [lerp(1.67, 1.96, warm), lerp(1.49, 1.04, warm), lerp(1.26, .62, warm)];
   const moonCol: V3 = [0.16, 0.22, 0.34];
   const sunCol: V3 = mix3(mul(daySun, dayAmt), moonCol, smooth(0.45, 0.85, night));
 
@@ -198,6 +204,8 @@ export class TownStage {
   private readonly staticInstsByLib = new Map<string, Array<{ x: number; y: number; z: number; yaw: number; s: number; tag?: string }>>();
   private readonly lampPosBuf = new Float32Array(12 * 4);
   private readonly lampColBuf = new Float32Array(12 * 3);
+  private readonly patrons = new Map<string, Actor>();
+  private guestTime = 0;
   private readonly carHeadBuf = new Float32Array(6 * 4);
 
   private constructor(
@@ -208,6 +216,7 @@ export class TownStage {
     atlasTex: WebGLTexture,
     groundTex: WebGLTexture,
     meadowTex: WebGLTexture,
+    private readonly exterior: Exterior,
   ) {
     const gl = stage.gl;
     this.gl = gl;
@@ -282,11 +291,12 @@ export class TownStage {
     const groundNames: string[] = [];
     for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) groundNames.push(`./assets/town/ground/g_${i}_${j}.webp`);
 
-    const [buf, atlasImg, meadowImg, groundImgs] = await Promise.all([
+    const [buf, atlasImg, meadowImg, groundImgs, exterior] = await Promise.all([
       unpack(`${base}/town3d.bin.gz`),
       loadBitmap(`${base}/town_atlas.webp`),
       loadBitmap('./assets/town/ground/m_grass.webp'),
       Promise.all(groundNames.map(loadBitmap)),
+      Exterior.load(gl),
     ]);
 
     const headerLen = new DataView(buf).getUint32(0, true);
@@ -344,7 +354,7 @@ export class TownStage {
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     if (aniso) gl.texParameterf(gl.TEXTURE_2D_ARRAY, aniso.TEXTURE_MAX_ANISOTROPY_EXT, 4);
 
-    return new TownStage(stage, header, verts, indices, atlasTex, groundTex, meadowTex);
+    return new TownStage(stage, header, verts, indices, atlasTex, groundTex, meadowTex, exterior);
   }
 
   /** Builds a ground mesh: fine resolution along the depressed stream corridor, coarse elsewhere. */
@@ -461,6 +471,7 @@ export class TownStage {
     engine: IGameEngine,
     origin: TownOrigin,
     traffic: CityTraffic,
+    enhance = true,
   ): void {
     const gl = this.gl;
     const W = this.stage.canvas.width;
@@ -611,6 +622,36 @@ export class TownStage {
       }
     }
 
+    // Animate only the seats belonging to visible, currently placed props.
+    const unitCount = this.stage.people.length;
+    const wardrobe = lens.viewer?.wardrobe ?? this.stage.people[0]?.wardrobe;
+    const present = new Set<string>();
+    const step = clamp(timeSec - this.guestTime, 0, .10);
+    this.guestTime = timeSec;
+    const populate = (lib: string, x: number, y: number, z: number, scale: number, yaw: number) => {
+      const seats = this.header.guests[lib];
+      if (!seats || !wardrobe || Math.hypot(x-lens.eye[0], y-lens.eye[1]) > 32) return;
+      const c = Math.cos(yaw)*scale, s = Math.sin(yaw)*scale;
+      const height = lib === 'tea_0' || lib === 'tea_3' ? .45 : .43;
+      seats.forEach(([dx, dy, angle, kind, sit], i) => {
+        const id = `${lib}/${x}/${y}/${i}`;
+        const px = x + c*dx - s*dy, py = y + s*dx + c*dy;
+        const distance = Math.hypot(px-lens.eye[0], py-lens.eye[1]);
+        if (distance > 31) return;
+        present.add(id);
+        let a = this.patrons.get(id);
+        if (!a) {
+          a = guest(wardrobe, id, Math.abs(Math.round(px*100+py*31)), [px,py,yaw+angle,kind,sit], height);
+          a.z = z;
+          this.patrons.set(id, a);
+        }
+        animateGuest(a, distance, lens.eye, timeSec, step);
+        fillOutdoorProbe(a.body.probe, atmo.skyTop, atmo.skyHor, atmo.groundAmb, atmo.night, px, py, this.header.lamps);
+        a.body.fade = clamp((31-distance)/5);
+        this.stage.people.push(a.body);
+      });
+    };
+
     // 4. Hardware-instanced library props (trees, bushes, lamps, parked cars, market stalls, benches, etc.)
     for (const [libKey, span] of Object.entries(this.header.libs)) {
       const statics = this.staticInstsByLib.get(libKey);
@@ -629,6 +670,7 @@ export class TownStage {
           if (st.tag === 'pazar' && !marketAlive) continue;
           if (!visible(st.x, st.y, 6, maxD)) continue;
           if (!pushInst(st.x, st.y, st.z, st.s, st.yaw, 0)) break;
+          populate(libKey, st.x, st.y, st.z, st.s, st.yaw);
           sumX += st.x; sumY += st.y; count++;
         }
       }
@@ -636,6 +678,7 @@ export class TownStage {
         for (let i = 0; i < dyns.length; i++) {
           const q = dyns[i];
           if (!pushInst(q[0], q[1], q[2], q[3], q[4], q[5])) break;
+          populate(libKey, q[0], q[1], q[2], q[3], q[4]);
           sumX += q[0]; sumY += q[1]; count++;
         }
       }
@@ -650,6 +693,29 @@ export class TownStage {
           radius: 140,
           castShadow: !isSmall,
         });
+      }
+    }
+
+    for (const id of this.patrons.keys()) if (!present.has(id)) this.patrons.delete(id);
+
+    // Group nearby instances at the front for the tight shadow pass. Each
+    // instance still appears exactly once in the full camera and far passes.
+    if (enhance) {
+      for (const b of batches) {
+        if (!b.castShadow || b.instCount < 2) continue;
+        let count = 0;
+        for (let i = 0; i < b.instCount; i++) {
+          const src = (b.instStart + i) * INST_FLOATS;
+          if (Math.hypot(this.instData[src]-lens.eye[0], this.instData[src+1]-lens.eye[1]) > 18) continue;
+          const dst = (b.instStart + count++) * INST_FLOATS;
+          if (src === dst) continue;
+          for (let j = 0; j < INST_FLOATS; j++) {
+            const tmp = this.instData[src+j];
+            this.instData[src+j] = this.instData[dst+j];
+            this.instData[dst+j] = tmp;
+          }
+        }
+        b.nearCount = count;
       }
     }
 
@@ -696,28 +762,37 @@ export class TownStage {
     gl.disable(gl.CULL_FACE);
     gl.clear(gl.DEPTH_BUFFER_BIT);
 
-    if (atmo.peopleLight.strength > 0.05) {
-      gl.enable(gl.POLYGON_OFFSET_FILL);
-      gl.polygonOffset(1.8, 3.5);
-      this.pDepth.use().m4('uView', km);
+    if (lens.viewer) this.stage.people.push(lens.viewer);
+    const drawCasters = (view: M4, near: boolean) => {
+      this.pDepth.use().m4('uView', view);
       gl.bindVertexArray(this.townVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.instVbo);
       for (let i = 0; i < batches.length; i++) {
         const b = batches[i];
         if (!b.castShadow) continue;
-        if (Math.hypot(b.cx - scx, b.cy - scy) > shadowR + b.radius) continue;
+        const count = near ? b.nearCount ?? b.instCount : b.instCount;
+        if (!count) continue;
+        if (near ? Math.hypot(b.cx-lens.eye[0], b.cy-lens.eye[1]) > 14 + b.radius :
+            Math.hypot(b.cx-scx, b.cy-scy) > shadowR + b.radius) continue;
         const off = b.instStart * INST_FLOATS * 4;
         gl.vertexAttribPointer(5, 4, gl.FLOAT, false, INST_FLOATS * 4, off);
         gl.vertexAttribPointer(6, 2, gl.FLOAT, false, INST_FLOATS * 4, off + 16);
-        gl.drawElementsInstanced(gl.TRIANGLES, b.count, gl.UNSIGNED_INT, b.first * 4, b.instCount);
+        gl.drawElementsInstanced(gl.TRIANGLES, b.count, gl.UNSIGNED_INT, b.first * 4, count);
       }
+      this.combat.drawDepth(view);
+    };
+    if (atmo.peopleLight.strength > .05) {
+      gl.enable(gl.POLYGON_OFFSET_FILL);
+      gl.polygonOffset(1.6, 3);
+      drawCasters(km, false);
       this.stage.drawPeopleDepth(km);
-      this.combat.drawDepth(km);
       gl.disable(gl.POLYGON_OFFSET_FILL);
     }
 
+    this.stage.nearShadows(lens, atmo.peopleLight, enhance, view => drawCasters(view, true));
+
     // ------------------------------------------------------------------ Pass 2: Main Framebuffer
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.stage.beginScene(enhance);
     gl.viewport(0, 0, W, H);
     gl.clearColor(atmo.fogCol[0], atmo.fogCol[1], atmo.fogCol[2], 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -725,7 +800,8 @@ export class TownStage {
     // 2a. Sky Dome
     gl.disable(gl.DEPTH_TEST);
     gl.depthMask(false);
-    this.pSky.use()
+    this.exterior.bind();
+    this.exterior.uniforms(this.pSky.use())
       .v3('uCamF', camF)
       .v3('uCamR', camR)
       .v3('uCamU', camU)
@@ -757,7 +833,7 @@ export class TownStage {
     gl.bindTexture(gl.TEXTURE_2D, this.meadowTex);
 
     const setCityLight = (p: Program) =>
-      p.use()
+      this.stage.bindShadows(this.exterior.uniforms(p.use()))
         .m4('uView', viewProj)
         .v3('uEye', lens.eye)
         .v3('uSunDir', atmo.sunDir)
@@ -801,6 +877,7 @@ export class TownStage {
 
     // 2d. Live 3D Skeletal People (Player worker + villagers, townsfolk, friendly & enemy armies)
     this.stage.drawPeople(lens, atmo.peopleLight, km);
+    this.stage.people.length = unitCount;
 
     // 2d+. 3D Weapons, Shields, Helmets, Armor, Mounts, Siege Engines & Projectiles
     gl.activeTexture(gl.TEXTURE0);
@@ -823,6 +900,7 @@ export class TownStage {
     this.combat.drawVfx(viewProj, camR, camU, lens.eye);
 
     gl.bindVertexArray(null);
+    if (enhance) this.stage.finishScene(lens, true, .12, 520);
   }
 
   dispose(): void {

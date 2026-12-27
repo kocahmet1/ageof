@@ -8,8 +8,17 @@ export const FAR = 260;
 const VS = /* glsl */ `#version 300 es
 precision highp float;
 out vec2 uv;
+flat out float focus;
+uniform highp sampler2D uDepth;
+uniform vec2 uProjection;
+float diopters(vec2 p) {
+  return (1. - textureLod(uDepth,p,0.).r * uProjection.y) / uProjection.x;
+}
 void main() {
   uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+  // Median in diopters keeps a single thin foreground edge from taking focus.
+  float a = diopters(vec2(.47,.5)), b = diopters(vec2(.5)), c = diopters(vec2(.53,.5));
+  focus = clamp(max(min(a,b),min(c,max(a,b))),0.,2.45);
   gl_Position = vec4(2.*uv-1.,0.,1.);
 }`;
 
@@ -18,13 +27,15 @@ precision highp float;
 uniform highp sampler2D uDepth;
 uniform sampler2D uScene;
 uniform vec2 uHalf;
-uniform float uStrength;
+uniform float uStrength, uAperture;
+uniform vec2 uProjection;
+flat in float focus;
 in vec2 uv;
 out vec4 frag;
 
 vec3 viewPos(vec2 p) {
   float z = textureLod(uDepth,p,0.).r;
-  float dist = ${NEAR} / (1. - z * ${1 - NEAR/FAR});
+  float dist = uProjection.x / (1. - z * uProjection.y);
   return vec3((p*2.-1.)*uHalf,-1.) * dist;
 }
 
@@ -58,14 +69,19 @@ void main() {
   vec3 blur = textureLod(uScene,uv,1.45).rgb;
   vec3 broad = textureLod(uScene,uv,4.3).rgb;
   vec3 p = viewPos(uv);
-  c += clamp((c-blur)*.16 + (c-broad)*.08,vec3(-.042),vec3(.042));
+  // Only focus on near subjects. Keep the view clear during normal traversal.
+  float coc = uAperture * smoothstep(.42,.95,focus) * max(0.,focus + 1./p.z - .22);
+  float defocus = smoothstep(.0002,.0026,coc);
+  vec3 soft = textureLod(uScene,uv,clamp(log2(1. + coc/px.y),0.,3.25)).rgb;
+  c += clamp((c-blur)*.095 + (c-broad)*.045,vec3(-.028),vec3(.028));
   float ao = visibility(p,px);
   c *= vec3(ao,ao,sqrt(ao)*.28+ao*.72);
+  c = mix(c,soft,defocus);
   vec3 bright = max(vec3(0.),broad-.68);
-  c += bright*.21;
+  c += bright*.115;
   // Preserve highlight detail while giving midtones more separation.
   c = clamp(c,0.,1.);
-  c = mix(c, c*c*(3.-2.*c), .22);
+  c = mix(c, c*c*(3.-2.*c), .14);
   vec2 q = uv-.5;
   c *= 1.025 - .32*dot(q,q);
   frag = vec4(c,1.);
@@ -80,6 +96,7 @@ export class Optics {
   private width = 0;
   private height = 0;
   private enabled = true;
+  private readonly reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
   constructor(private gl: GL) {
     this.program = new Program(gl, VS, FS);
@@ -126,7 +143,7 @@ export class Optics {
     gl.bindFramebuffer(gl.FRAMEBUFFER,this.enabled ? ms?.fb ?? this.target : null);
   }
 
-  finish(fov: number, street: boolean): void {
+  finish(fov: number, street: boolean, firstPerson: boolean, near: number, far: number): void {
     if (!this.enabled) return;
     const gl = this.gl, w = this.width, h = this.height;
     if (w*h <= 2200000 && this.msaa) {
@@ -140,7 +157,8 @@ export class Optics {
     gl.generateMipmap(gl.TEXTURE_2D);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
     const t = Math.tan(fov*.5);
-    this.program.use().i('uScene',0).i('uDepth',1).v2('uHalf',t*w/h,t).f('uStrength',street ? 1.04 : .72);
+    this.program.use().i('uScene',0).i('uDepth',1).v2('uHalf',t*w/h,t).f('uStrength',street ? .93 : .69)
+      .v2('uProjection',near,1-near/far).f('uAperture',firstPerson && !this.reduceMotion.matches ? .004 : 0);
     gl.drawArrays(gl.TRIANGLES,0,3);
   }
 }

@@ -22,7 +22,7 @@ import { tileToCity, type CityDoor } from './cityMath';
 
 import { graphics } from '../render/GraphicsSettings';
 import { Street } from './Street';
-import { WalkCamera } from './Walk';
+import { WalkCamera, walkStep } from './Walk';
 
 export interface Sky { hour: number; night: number }
 export interface ClosedLocation {
@@ -136,12 +136,15 @@ export class InsideView {
   /** Where each worker was when the player last looked away. */
   private readonly left = new Map<number, { place: string; spot: string | null; act: Act; x: number; y: number }>();
 
-  /** Current close-up mode: inside a specific room/yard, or freely exploring the 3D city. */
   private loadingPeople?: Promise<Wardrobe>;
   private loadingProps?: Promise<Props>;
   private readonly pov = new WalkCamera();
+  private observingRoom = false;
+  private readonly reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  private get cameraMotion(): boolean { return graphics.current.shake && !this.reduceMotion.matches; }
   private district: Street | null = null;
   private street: Street | null = null;
+  /** Room or yard, live city, or free street exploration. */
   mode: 'place' | 'city' | 'street' = 'place';
   /** A picture has been drawn, so the map behind need not be. */
   covering = false;
@@ -300,7 +303,7 @@ export class InsideView {
   }
 
   get isFirstPerson(): boolean {
-    return this.wantDist < 0.05 && this.dist < 0.55;
+    return this.mode === 'street' || this.wantDist < 0.05 && this.dist < 0.55;
   }
 
   get inCity(): boolean {
@@ -420,7 +423,7 @@ export class InsideView {
       .catch(e => { this.loadingProps = undefined; throw e; })]);
     this.props = props;
   }
-  /** Fetches what every place needs, ahead of time. */
+
   private async ensureTownStage(): Promise<TownStage> {
     await this.tools();
     if (this.townStage) return this.townStage;
@@ -498,6 +501,8 @@ export class InsideView {
     this.isOpen = true;
     this.closing = false;
     this.mode = 'city';
+    this.lastError = '';
+    this.covering = false;
     this.engine = engine;
     this.unitId = unitId;
     this.town = null;
@@ -577,6 +582,7 @@ export class InsideView {
     this.isOpen = true;
     this.closing = false;
     this.mode = 'place';
+    this.lastError = '';
     this.covering = false;
     this.engine = engine;
     this.town = town;
@@ -623,6 +629,7 @@ export class InsideView {
       );
       if (!this.isOpen || this.closing || this.mode !== 'place') { room.dispose(); return false; }
       this.place = room;
+      this.observingRoom = false;
       stage.swap.fill(1);
       if (town.kind === 'ev') {
         stage.swap.set(choose(WALLS, key, 1), 3);
@@ -1199,7 +1206,9 @@ export class InsideView {
     this.cameraCity(dt);
     const atmo = computeTownAtmosphere(sky.hour, sky.night);
     city.update(this.clock, Math.max(1e-4, step), atmo, this.isFirstPerson);
-    ts.draw({ eye: this.eye, at: this.at, fov: this.cityFov }, atmo, this.clock, engine, city.origin, city.traffic);
+    ts.draw({ eye: this.eye, at: this.at, fov: this.cityFov, firstPerson: this.isFirstPerson,
+      viewer: this.isFirstPerson && !city.myDead ? city.me.body : undefined },
+      atmo, this.clock, engine, city.origin, city.traffic, this.enhance);
     this.overlayCity(city);
     this.murmur.update(paused ? 0 : 1.4);
   }
@@ -1332,14 +1341,14 @@ export class InsideView {
     this.dist += (this.wantDist - this.dist) * (1 - Math.exp(-dt * 9));
     if (this.wantDist === 0 && this.dist < 0.08) this.dist = 0;
 
-    const shake = city.cameraShake;
+    const shake = this.cameraMotion ? city.cameraShake : 0;
     const shX = shake > 0.01 ? Math.sin(this.clock * 43) * shake * 0.14 : 0;
     const shY = shake > 0.01 ? Math.cos(this.clock * 51) * shake * 0.14 : 0;
     const shZ = shake > 0.01 ? Math.sin(this.clock * 67) * shake * 0.10 : 0;
 
     if (this.isFirstPerson && !city.myDead) {
       const eyeH = me.height;
-      const bob = me.motion === 'walk' ? Math.sin(me.mt * 8.5) * 0.032 : 0;
+      const bob = this.cameraMotion && me.motion === 'walk' ? Math.sin(me.mt * 8.5) * 0.032 : 0;
       const ex = me.x + Math.cos(this.yaw) * 0.08 + shX;
       const ey = me.y + Math.sin(this.yaw) * 0.08 + shY;
       const ez = me.z + eyeH + bob + shZ;
@@ -1362,7 +1371,7 @@ export class InsideView {
   }
 
   private cameraPlace(dt: number): void {
-    const d = this.place!.d, me = this.live!.me;
+    const place = this.place!, live = this.live!, d = place.d, me = live.me;
     if (this.drift) {
       const q = 1 - Math.exp(-dt * 1.5), a = turn(this.yaw, this.drift.yaw);
       this.yaw += a * q;
@@ -1372,9 +1381,35 @@ export class InsideView {
     this.dist += (this.wantDist - this.dist) * (1 - Math.exp(-dt * 8));
     if (this.wantDist === 0 && this.dist < 0.08) this.dist = 0;
 
+    // “İçeri bak” opens the room without a worker. Walk the navigation grid
+    // independently so the camera never collapses onto its own orbit target.
+    if (this.isFirstPerson && !me) {
+      const cam = this.pov;
+      if (!this.observingRoom) {
+        cam.start(...place.near(...d.door.in), d.door.yaw);
+        this.yaw = cam.yaw;
+        this.pitch = cam.pitch;
+        this.observingRoom = true;
+      }
+      cam.yaw = this.yaw;
+      cam.pitch = this.pitch;
+      cam.turn(this.keys, dt);
+      this.yaw = cam.yaw;
+      this.pitch = cam.pitch;
+      const speed = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') ? 2.65 : 1.36;
+      const [x, y] = walkStep(cam.x, cam.y, cam.yaw, this.keys, speed * Math.min(dt, 0.08), (x, y) =>
+        place.free[place.cell(x, y)] === 1 && live.actors.every(a =>
+          a.hidden || a.gone || Math.hypot(x - a.x, y - a.y) >= Math.min(0.43, Math.hypot(cam.x - a.x, cam.y - a.y))));
+      cam.move(x, y, dt);
+      const lens = cam.lens();
+      this.eye = lens.eye;
+      this.at = lens.at;
+      return;
+    }
+    this.observingRoom = false;
     if (this.isFirstPerson && me) {
       const eyeH = me.seat ? 1.18 : me.doing?.act === 'floorPlay' ? 0.68 : me.height;
-      const bob = me.motion === 'walk' ? Math.sin(me.mt * 7.5) * 0.025 : 0;
+      const bob = this.cameraMotion && me.motion === 'walk' ? Math.sin(me.mt * 7.5) * 0.025 : 0;
       const ex = me.x + Math.cos(this.yaw) * 0.06;
       const ey = me.y + Math.sin(this.yaw) * 0.06;
       const ez = me.z + eyeH + bob;

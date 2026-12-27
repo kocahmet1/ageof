@@ -15,6 +15,9 @@ import struct
 import sys
 import time
 from collections import defaultdict
+from contextlib import ExitStack
+from functools import partial
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -72,6 +75,12 @@ print('Saved town_atlas.webp')
 #    while keeping lush volumetric silhouettes and smooth spherical canopy normals.
 import geo  # noqa: E402
 import parts  # noqa: E402
+from tea_service import tea_service  # noqa: E402
+
+# Live city coordinates have +Y pointing south. Mirror the individual sign
+# regions so that their lettering is readable when seen from the street.
+for name, (u0, v0, u1, v1) in parts.UVT.items():
+    parts.UVT[name] = (u1, v0, u0, v1)
 
 _orig_leaves = parts.leaves
 
@@ -292,8 +301,8 @@ def pack_mesh(mesh, origin=(0.0, 0.0, 0.0), is_vehicle=False, is_lamp=False, dro
             blended = rn_norm + f_leaf * 0.35
             blended /= np.maximum(np.linalg.norm(blended, axis=1, keepdims=True), 1e-6)
             N[leaf_idx] = blended[:, None, :]
-        # Zero leaf UVs (unused after normal extraction) for much better compression
-        UV[is_leaf] = 0.0
+        # Leaf coordinates for clustered silhouettes at eye level
+        UV[is_leaf] = [[0, 0], [1, 0], [.5, 1]]
 
     # Quantize positions (1/256m ≈ 4mm) and non-atlas UVs (1/64m) to exact binary fractions for clean deduplication & 2x smaller gzip
     P = (np.round(P * 256.0) * (1.0 / 256.0)).astype(np.float32)
@@ -309,10 +318,11 @@ def pack_mesh(mesh, origin=(0.0, 0.0, 0.0), is_vehicle=False, is_lamp=False, dro
         sway[is_leaf] = 75
     is_flag = mat == geo.FLAGM
     if is_flag.any():
-        u_rel = UV[is_flag, :, 0]
-        u_min = u_rel.min(axis=1, keepdims=True)
-        u_span = np.maximum(u_rel.max(axis=1, keepdims=True) - u_min, 1e-3)
-        sway[is_flag] = np.clip(((u_rel - u_min) / u_span) * 110.0, 0, 127).astype(np.int8)
+        # Use the whole flag width, so adjacent panels sharing a vertex
+        # move together. Per-triangle min/max tears the cloth at each seam.
+        u0, _, u1, _ = parts.UVT['flag']
+        fraction = (UV[is_flag, :, 0] - u0) / (u1 - u0)
+        sway[is_flag] = np.clip(fraction * 110., 0, 110).astype(np.int8)
     is_grass = (mat == geo.GRASS) | (mat == geo.STRAW)
     if is_grass.any():
         sway[is_grass] = 55
@@ -497,12 +507,27 @@ for dyn in (
         base, _, bkey = canonical_lib(dyn)
         needed_bases.setdefault(base, bkey)
 
+# Keep seats and vendors attached to their prop, including player-built markets.
+# The renderer animates them independently of the player and simulation NPCs.
+guests = defaultdict(list)
+
+
+def record_guest(key, mesh, x, y, rot, rng, kind, sit=False):
+    guests[key].append([round(float(x), 3), round(float(y), 3),
+                        round(float(np.radians(rot)), 4), str(kind), sit])
+
+
 for base, bkey in sorted(needed_bases.items()):
     qm = geo.Mesh(1)
     if bkey.startswith('__rot0__'):
         ROT0_BUILDERS[bkey[8:]](qm)
     elif bkey in town.LIBS and town.LIBS[bkey].fn is not None:
-        town.LIBS[bkey].fn(qm)
+        with ExitStack() as stack:
+            if base.startswith(('tea_', 'stall_')):
+                stack.enter_context(patch.object(town.life, 'person', partial(record_guest, base)))
+            if base.startswith('tea_'):
+                stack.enter_context(tea_service(qm))
+            town.LIBS[bkey].fn(qm)
     else:
         continue
     is_veh = base.startswith('car') or base in ('bus', 'tractor', 'loco') or base.startswith('vagon_')
@@ -701,6 +726,7 @@ header = dict(
     buildings=buildings_meta,
     chunks=chunks_meta,
     libs=libs_meta,
+    guests=guests,
     insts=insts_meta,
     lamps=lamps_meta,
     stream=stream_pts,
@@ -717,7 +743,7 @@ header = dict(
 js = json.dumps(header, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
 js += b' ' * (-len(js) % 4)
 raw = struct.pack('<I', len(js)) + js + V_buf.tobytes() + I_buf.tobytes()
-gz = gzip.compress(raw, compresslevel=9)
+gz = gzip.compress(raw, compresslevel=9, mtime=0)
 out_path = os.path.join(OUT_DIR, 'town3d.bin.gz')
 with open(out_path, 'wb') as f:
     f.write(gz)

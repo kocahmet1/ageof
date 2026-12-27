@@ -139,7 +139,7 @@ uniform vec3 uEye;
 uniform vec3 uSunDir;
 uniform vec3 uSunCol;
 uniform vec4 uKeyMap;
-uniform sampler2D uShadow;
+uniform highp sampler2DShadow uShadow;
 uniform vec3 uSkyTop;
 uniform vec3 uSkyHor;
 uniform vec3 uGroundAmb;
@@ -162,10 +162,10 @@ float shadowAt(vec4 kl, float ndl) {
   float bias = max(0.0014, 0.004 * (1.0 - ndl));
   float px = uKeyMap.x * uKeyMap.y;
   float s = 0.0;
-  s += p.z - bias < texture(uShadow, p.xy + vec2(-px, -px)).r ? 1.0 : 0.0;
-  s += p.z - bias < texture(uShadow, p.xy + vec2( px, -px)).r ? 1.0 : 0.0;
-  s += p.z - bias < texture(uShadow, p.xy + vec2(-px,  px)).r ? 1.0 : 0.0;
-  s += p.z - bias < texture(uShadow, p.xy + vec2( px,  px)).r ? 1.0 : 0.0;
+  s += texture(uShadow, vec3(p.xy + vec2(-px, -px), p.z - bias));
+  s += texture(uShadow, vec3(p.xy + vec2( px, -px), p.z - bias));
+  s += texture(uShadow, vec3(p.xy + vec2(-px,  px), p.z - bias));
+  s += texture(uShadow, vec3(p.xy + vec2( px,  px), p.z - bias));
   return mix(1.0, s * 0.25, uKeyMap.z);
 }
 

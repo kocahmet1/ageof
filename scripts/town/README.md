@@ -29,3 +29,19 @@ After decompression, the file contains a little-endian 32-bit JSON length, the J
 3000 × 3000 obstacle grid (10 cm cells, most significant bit first), then 20-byte vertices. Models are local
 to their anchors. The renderer places buildings, their parts and people at runtime. Run
 `npm test -- tests/street.test.ts` to check the export and controls.
+
+## Live city assets
+
+Run the following commands in a copy of the project on Linux with g++, NumPy, OpenCV, Pillow and
+DejaVu fonts. The generator writes temporary ground and atlas files in its working directory.
+
+```sh
+cd scripts/town
+g++ -O3 -shared -fPIC -o libground.so ground.cpp -lpthread
+python3 export_city3d.py
+```
+
+The files `town3d.bin.gz` and `town_atlas.webp` go in `public/assets/inside`. The live city uses
+positive Y towards the south. The F2 street uses positive Y towards the north. Both exports record
+guest positions relative to the corresponding chairs and stalls. The renderer animates guests
+independently from the simulation units that accept orders.

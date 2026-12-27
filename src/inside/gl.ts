@@ -44,3 +44,23 @@ export async function unpack(url: string): Promise<ArrayBuffer> {
   if (raw[0] !== 0x1f || raw[1] !== 0x8b) return raw.buffer as ArrayBuffer;
   return new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
 }
+
+/** Load a colour map, or a vertical strip of square layers with separate mipmaps. */
+export async function texture(gl: GL, name: string, layers = 1): Promise<WebGLTexture> {
+  const res = await fetch(name);
+  if (!res.ok) throw Error(name);
+  const bmp = await createImageBitmap(await res.blob(), { colorSpaceConversion: 'none' });
+  const tex = gl.createTexture()!;
+  const target = layers > 1 ? gl.TEXTURE_2D_ARRAY : gl.TEXTURE_2D;
+  gl.bindTexture(target, tex);
+  if (layers === 1) gl.texImage2D(target, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+  else {
+    if (bmp.height !== bmp.width * layers) throw Error('Invalid material strip ' + name);
+    gl.texImage3D(target, 0, gl.RGBA8, bmp.width, bmp.width, layers, 0, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+  }
+  gl.generateMipmap(target);
+  const an = gl.getExtension('EXT_texture_filter_anisotropic');
+  if (an) gl.texParameterf(target, an.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(4, gl.getParameter(an.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+  bmp.close();
+  return tex;
+}

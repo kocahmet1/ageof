@@ -17,3 +17,17 @@ They need Linux, Python 3 with numpy, OpenCV and Pillow, Node with esbuild, and 
 The game side is in `src/inside` (loaded only when somebody goes in), `src/town/Places.ts` (which building holds which place)
 and `src/ui/VisitUI.ts` (the cards on the map). Who is where at any hour is decided in `src/inside/Scenes.ts` from the clock
 alone, so nothing has to run while nobody looks.
+
+## Rebuilding the surface maps
+
+The [source credits and licences](../../public/assets/inside/materials/CREDITS.md) list the original maps.
+The game ships with the packed WebP files. To rebuild them, put the source files in one directory.
+
+* Each Poly Haven surface needs its 1K JPEG maps named `<asset>_diff_1k.jpg`,
+  `<asset>_nor_gl_1k.jpg` and `<asset>_arm_1k.jpg`. Fine Grained Wood uses `col` in place of `diff`.
+* The two skies use the Radiance files `<asset>_2k.hdr`.
+* The head scan uses `Map-COL.jpg`, `Map-SPEC.jpg` and `Infinite-Level_02_Disp_NoSmoothUV-4096.jpg`.
+
+Install the optional packing tool with `npm install --no-save --package-lock=false sharp`, then run
+`node scripts/inside/materials.cjs /path/to/source/maps`. The layer order in the script matches the
+material indices in both exterior shaders. Each 768-pixel square gets its own mipmaps in WebGL.
