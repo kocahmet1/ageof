@@ -264,6 +264,43 @@ export class Stage {
     }
   }
 
+  /** Exposes the shared shadow framebuffer for the 3D city renderer. */
+  get shadowTarget(): { fb: WebGLFramebuffer; tex: WebGLTexture; size: number } {
+    return this.shadow;
+  }
+
+  /** Renders all actors in stage.people into the currently bound depth shadow framebuffer. */
+  drawPeopleDepth(view: M4): void {
+    const gl = this.gl;
+    const m = this.dMan.use().m4('uView', view);
+    for (const b of this.people) {
+      m.v4s('uBone[0]', b.skeleton.rows);
+      for (const q of b.light) { gl.bindVertexArray(q.vao); gl.drawElements(gl.TRIANGLES, q.count, gl.UNSIGNED_SHORT, 0); }
+    }
+    gl.bindVertexArray(null);
+  }
+
+  /** Renders all actors in stage.people with the full skeletal PBR shader against the active shadow map. */
+  drawPeople(lens: Lens, light: Light, km: M4): void {
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.shadow.tex);
+    gl.disable(gl.CULL_FACE);
+    this.planes.fill(0);
+    const m = this.pMan.use().m4('uView', this.view).v3('uEye', lens.eye).v4('uKey', light.key).v3('uKeyCol', light.color).m4('uKeyMat', km)
+      .v4('uKeyMap', [1 / this.shadow.size, light.soft, light.strength, light.reach]).i('uShadow', 0).v4s('uWalls[0]', this.planes).f('uExposure', light.exposure).v3('uGrade', light.grade);
+    for (const b of this.people) {
+      const s = b.skeleton, k = b.look, far = Math.hypot(b.pos[0] - lens.eye[0], b.pos[1] - lens.eye[1], b.pos[2] + 1 - lens.eye[2]) * Math.tan(lens.fov / 2) > 7.5;
+      b.kind[2] = b.smile;
+      m.v4s('uBone[0]', s.rows).v4('uFace', [s.rest.eye, s.rest.headSize, b.blink, b.jaw]).v3('uKind', b.kind).v3s('uProbe[0]', b.probe).v3s('uPal[0]', b.pal).v4s('uPat[0]', b.pat).v3s('uPal2[0]', b.pal2)
+        .v4('uGaze', [b.gaze[0], b.gaze[1], 1, b.tired]).v4('uPaint', [k.stubble ?? 0, k.brows ?? 1, k.lipstick ?? 0, k.age ?? 0]).v3('uHair', b.hair).f('uFade', b.fade);
+      if (b.fade < 0.99) { gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); }
+      for (const q of far ? b.light : b.parts) { gl.bindVertexArray(q.vao); gl.drawElements(gl.TRIANGLES, q.count, gl.UNSIGNED_SHORT, 0); }
+      if (b.fade < 0.99) gl.disable(gl.BLEND);
+    }
+    gl.bindVertexArray(null);
+  }
+
   /** Where a point of the place lies on the canvas, 0..1 from the top left, and whether it is in front. */
   project(p: V3): [number, number, boolean] {
     const v = this.view, w = v[3] * p[0] + v[7] * p[1] + v[11] * p[2] + v[15];

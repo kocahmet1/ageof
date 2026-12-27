@@ -255,6 +255,7 @@ class AoE2App {
       isModalOpen: () => this.isSimBlockedByModal() || this.visits.inside,
       onStreet: (x, y) => { void this.visits.street(x, y); },
       onPlaces: (places, worker, x, y) => this.visits.places(places, worker, x, y),
+      onZoomIntoCity: (at) => { void this.visits.enterCity(at.tileX, at.tileY, at.unitId, true); },
       onFollowEnd: () => this.visits.released(),
     };
     this.visits.reset();
@@ -462,11 +463,14 @@ class AoE2App {
     // Drain spatial sound events into Web Audio SoundEngine (compute viewport only when needed)
     const soundEvents = engine.drainSoundEvents();
     const audioActive = this.sound.unlocked && !this.sound.muted;
-    const needVp = (soundEvents.length > 0 && audioActive) || (listening && audioActive && !modalBlocked && !engine.paused);
+    const insideListener = this.visits.listenerTile();
+    const needVp = (!insideListener && soundEvents.length > 0 && audioActive) || (listening && audioActive && !modalBlocked && !engine.paused);
     const vp = needVp ? renderer.getViewport() : null;
-    if (soundEvents.length > 0 && vp) {
+    if (soundEvents.length > 0 && (insideListener || vp)) {
+      const lx = insideListener ? insideListener[0] : vp!.centerTileX;
+      const ly = insideListener ? insideListener[1] : vp!.centerTileY;
       for (let i = 0; i < soundEvents.length; i++) {
-        this.sound.play(soundEvents[i], vp.centerTileX, vp.centerTileY, engine.gameSpeed);
+        this.sound.play(soundEvents[i], lx, ly, engine.gameSpeed);
       }
     }
 

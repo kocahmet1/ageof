@@ -76,8 +76,15 @@ export class Actor {
     if (motion === this.motion) return;
     this.from.set(this.pose);
     this.blend = 0; this.blendT = blendT;
-    this.motion = motion; this.mt = motion === 'shoot' || motion === 'kick' || motion === 'wave' || motion === 'salute' || motion === 'hand2' ? 0 : dice(this.who.seed, 91) * 40;
+    this.motion = motion;
+    const resetZero =
+      motion === 'shoot' || motion === 'kick' || motion === 'wave' || motion === 'salute' || motion === 'hand2' ||
+      motion === 'dieFall' || motion === 'hitFlinch' || motion === 'slash' || motion === 'thrust' || motion === 'bowDraw' ||
+      motion === 'crossbowAim' || motion === 'javelinThrow' || motion === 'rifleFire' || motion === 'mgFire' ||
+      motion === 'slapStrike' || motion === 'rideSlash' || motion === 'rideBow' || motion === 'toolSwing';
+    this.mt = resetZero ? 0 : dice(this.who.seed, 91) * 40;
   }
+  restartMotion(): void { this.mt = 0; }
   snap(): void { this.blend = 1; }
 
   /** Where he looks, as angles from straight ahead. */

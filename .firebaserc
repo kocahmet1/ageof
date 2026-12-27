@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "wise-operator-z4flp",
+    "production": "wise-operator-z4flp"
+  }
+}

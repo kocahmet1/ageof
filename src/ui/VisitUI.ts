@@ -16,6 +16,7 @@ const FOLLOW_ZOOM = 2.4;
 export class VisitUI {
   private readonly card = document.createElement('div');
   private readonly chip = document.createElement('div');
+  private readonly streetBtn = document.createElement('button');
   private view: InsideView | null = null;
   private loading: Promise<InsideView | null> | null = null;
   /** The worker the camera is with, or whose arrival opens the door for the player too. */
@@ -32,22 +33,58 @@ export class VisitUI {
     private readonly now: () => { engine: IGameEngine | null; renderer: IPixiRenderer | null }, private readonly showHud: (on: boolean) => void,
   ) {
     this.card.className = 'visit-card'; this.chip.className = 'visit-chip';
-    ui.append(this.card, this.chip);
-    for (const el of [this.card, this.chip]) for (const e of ['pointerdown', 'pointerup', 'click', 'contextmenu', 'wheel'] as const) el.addEventListener(e, (ev) => { ev.stopPropagation(); if (e === 'contextmenu') ev.preventDefault(); });
+    this.streetBtn.type = 'button';
+    this.streetBtn.className = 'visit-street';
+    this.streetBtn.textContent = '🚶 3D Sokak (Z)';
+    this.streetBtn.title = 'Şehri 3D sokak görünümünde gez (WASD + Fare) — veya haritada tekerlekle yakınlaş';
+    this.streetBtn.addEventListener('click', () => { this.sound.play({ sound: 'ui_click' }); this.enterCityAtCamera(); });
+    ui.append(this.card, this.chip, this.streetBtn);
+    for (const el of [this.card, this.chip, this.streetBtn]) for (const e of ['pointerdown', 'pointerup', 'click', 'contextmenu', 'wheel'] as const) el.addEventListener(e, (ev) => { ev.stopPropagation(); if (e === 'contextmenu') ev.preventDefault(); });
     window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !this.inside && (this.popup || this.picking)) { e.stopImmediatePropagation(); this.dismiss(); } }, true);
   }
 
-  /** The player is looking into a place: the map need not be drawn. */
+  /** The player is looking into a place or walking in the 3D city: the map need not be drawn. */
   get covering(): boolean { return this.view?.covering ?? false; }
   get inside(): boolean { return this.view?.isOpen ?? false; }
+  get inCity(): boolean { return this.view?.inCity ?? false; }
+  get insideView(): InsideView | null { return this.view; }
+  listenerTile(): [number, number] | null { return this.view?.listenerTile() ?? null; }
 
   private who(id: number): string { return workerPerson(id).name; }
 
   private load(): Promise<InsideView | null> {
     return (this.loading ??= import('../inside/Inside').then(({ InsideView }) => {
       const v = new InsideView(this.host, {
-        onLeft: (id) => { const { engine, renderer } = this.now(); if (!engine) return; engine.issueCommand({ type: 'leave_place', playerId: engine.humanPlayerId, unitId: id }); const u = engine.units.get(id); if (u && renderer) { renderer.setSelection([id]); renderer.centerCameraOnTile(u.x, u.y); } },
-        onClosed: (tile) => { this.showHud(true); this.watching = null; this.chipState = '?'; const { engine, renderer } = this.now(), p = this.last && engine ? findPlace(engine.buildings, this.last) : undefined; if (tile) renderer?.centerCameraOnTile(tile.x, tile.y); else if (p && renderer) renderer.centerCameraOnTile(p.cx, p.cy); },
+        onLeft: (id) => {
+          const { engine, renderer } = this.now();
+          if (!engine) return;
+          engine.issueCommand({ type: 'leave_place', playerId: engine.humanPlayerId, unitId: id });
+          if (!this.inside) {
+            const u = engine.units.get(id);
+            if (u && renderer) { renderer.setSelection([id]); renderer.centerCameraOnTile(u.x, u.y); }
+          }
+        },
+        onEntered: (place, id) => {
+          const { engine } = this.now();
+          if (!engine) return;
+          this.last = place.id;
+          engine.issueCommand({ type: 'visit', playerId: engine.humanPlayerId, unitId: id, place: place.id, hurry: true });
+        },
+        onClosed: (at) => {
+          this.showHud(true);
+          this.watching = null;
+          this.chipState = '?';
+          this.state = '?';
+          const { engine, renderer } = this.now();
+          if (at && renderer) {
+            renderer.centerCameraOnTile(at.tileX, at.tileY);
+            if (at.fromZoomOut) renderer.setZoom(3.1);
+            if (at.unitId !== null) renderer.setSelection([at.unitId]);
+          } else {
+            const p = this.last && engine ? findPlace(engine.buildings, this.last) : undefined;
+            if (p && renderer) renderer.centerCameraOnTile(p.cx, p.cy);
+          }
+        },
         daylight: () => this.now().engine?.config.daylight ?? 'cycle',
         volume: () => graphics.current.volume,
       });
@@ -89,10 +126,74 @@ export class VisitUI {
       const view = await this.load();
       if (!view || this.now().engine !== engine) return;
       this.showHud(false);
+      this.streetBtn.classList.remove('on');
       if (!await view.openStreet(engine, x, y)) this.showHud(true);
     } finally {
       this.entering = false; this.chipState = '?'; this.state = '?';
     }
+  }
+
+  /** Drops directly into the continuous 3D city at (tileX, tileY), optionally driving a specific villager. */
+  async enterCity(tileX: number, tileY: number, unitId: number | null, fromIso = true): Promise<boolean> {
+    const { engine, renderer } = this.now();
+    if (!engine || !renderer || !engine.config.townOrigin || this.inside || this.entering) return false;
+    this.entering = true;
+    this.dismiss();
+    try {
+      const v = await this.load();
+      if (!v || this.now().engine !== engine) return false;
+      renderer.follow(null);
+      this.showHud(false);
+      this.streetBtn.classList.remove('on');
+      const ok = await v.openCity(engine, tileX, tileY, unitId, { fromIso });
+      if (!ok) this.showHud(true);
+      return ok;
+    } finally {
+      this.entering = false; this.chipState = '?'; this.state = '?';
+    }
+  }
+
+  private enterCityAtCamera(): void {
+    const { engine, renderer } = this.now();
+    if (!engine || !renderer || !engine.config.townOrigin) return;
+    const origin = engine.config.townOrigin;
+    const ids = renderer.getSelectedIds();
+    let unitId: number | null = null;
+    let tx = origin.x + 68;
+    let ty = origin.y + 68;
+    if (ids.length === 1) {
+      const u = engine.units.get(ids[0]);
+      if (u && u.ownerId === engine.humanPlayerId && u.type === 'villager' && u.hp > 0 && u.garrisonedInId === null) {
+        unitId = u.id;
+        tx = u.x;
+        ty = u.y;
+      }
+    }
+    if (unitId === null) {
+      const vp = renderer.getViewport();
+      const inCity =
+        vp.centerTileX >= origin.x - 6 &&
+        vp.centerTileY >= origin.y - 6 &&
+        vp.centerTileX <= origin.x + 142 &&
+        vp.centerTileY <= origin.y + 142;
+      if (inCity) {
+        tx = vp.centerTileX;
+        ty = vp.centerTileY;
+      }
+      // Bind to a nearby living villager if one is close to the camera center
+      let bestDist = 7.5;
+      for (const u of engine.units.values()) {
+        if (u.ownerId !== engine.humanPlayerId || u.type !== 'villager' || u.hp <= 0 || u.garrisonedInId !== null || u.visit?.inside) continue;
+        const d = Math.hypot(u.x - tx, u.y - ty);
+        if (d < bestDist) {
+          bestDist = d;
+          unitId = u.id;
+          tx = u.x;
+          ty = u.y;
+        }
+      }
+    }
+    void this.enterCity(tx, ty, unitId, true);
   }
 
   private async enter(place: TownPlace, worker: number | null): Promise<void> {
@@ -103,6 +204,7 @@ export class VisitUI {
       if (!view || this.now().engine !== engine) return;
       renderer.follow(null);
       this.showHud(false);
+      this.streetBtn.classList.remove('on');
       if (!await view.open(engine, place, worker)) this.showHud(true);
     } finally {
       this.entering = false; this.chipState = '?'; this.state = '?';
@@ -111,7 +213,7 @@ export class VisitUI {
   private entering = false;
 
   /** A new match, or back to the title. */
-  reset(): void { this.view?.close(); this.watching = null; this.following = false; this.dismiss(); this.card.classList.remove('on'); this.chip.classList.remove('on'); }
+  reset(): void { this.view?.close(); this.watching = null; this.following = false; this.dismiss(); this.card.classList.remove('on'); this.chip.classList.remove('on'); this.streetBtn.classList.remove('on'); }
 
   update(dt: number): void {
     const { engine, renderer } = this.now(); if (!engine || !renderer) return;
@@ -129,6 +231,7 @@ export class VisitUI {
 
   /** What the selection or the last click offers. */
   private drawCard(engine: IGameEngine, renderer: IPixiRenderer): void {
+    this.streetBtn.classList.toggle('on', Boolean(engine.config.townOrigin) && !this.inside);
     const ids = renderer.getSelectedIds(), me = engine.humanPlayerId, turkish = engine.players[me]?.civ === 'turkiye', only = ids.length === 1 ? ids[0] : -1;
     const b = only >= 0 ? engine.buildings.get(only) : undefined, u = only >= 0 ? engine.units.get(only) : undefined;
     if (this.popup && this.popup.worker === null && ids.length) { this.popup = null; }
@@ -158,8 +261,12 @@ export class VisitUI {
     if (worker) {
       const r = document.createElement('div'); r.className = 'visit-row';
       const p = worker.visit && findPlace(engine.buildings, worker.visit.place);
-      if (p && worker.visit!.inside) { head(`${this.who(worker.id)}: ${p.name}`); r.append(this.button('Yanına git', () => { this.watching = worker.id; this.following = true; }, 'go')); } else { head(`İşçi ${this.who(worker.id)}`); r.append(this.button('🏠 Eve git', () => this.send(worker.id, 'home'), 'go')); }
-      const t = document.createElement('p'); t.textContent = 'Bir dükkâna, kahveye, eve ya da sahaya sağ tıklayın: işçi oraya girer.'; this.card.append(r, t);
+      if (p && worker.visit!.inside) { head(`${this.who(worker.id)}: ${p.name}`); r.append(this.button('Yanına git', () => { this.watching = worker.id; this.following = true; }, 'go')); } else {
+        head(`İşçi ${this.who(worker.id)}`);
+        if (engine.config.townOrigin) r.append(this.button('🚶 Sokakta gez', () => { void this.enterCity(worker.x, worker.y, worker.id, true); }, 'go'));
+        r.append(this.button('🏠 Eve git', () => this.send(worker.id, 'home'), engine.config.townOrigin ? '' : 'go'));
+      }
+      const t = document.createElement('p'); t.textContent = engine.config.townOrigin ? 'Tekerlekle iyice yakınlaşın ya da "Sokakta gez"e tıklayın: işçiyi WASD ile tüm şehirde kontrol edin.' : 'Bir dükkâna, kahveye, eve ya da sahaya sağ tıklayın: işçi oraya girer.'; this.card.append(r, t);
     }
   }
 
