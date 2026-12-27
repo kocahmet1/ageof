@@ -7,12 +7,18 @@ struct HeadGear{const Body&B;Out&O;std::string only;V E;F s;
  Part part(Sdf f,V lo,V hi,F cell,std::function<int(V)> mat){Part P;P.f=[=](V p){return f(L(p))*s;};P.lo=lo*s+E;P.hi=hi*s+E;P.cell=cell*s;P.mat=[=](V p){return mat(L(p));};P.skin=[=](V p){return skin(L(p));};P.uv=[=](V p,F&u,F&v){V q=L(p);u=std::fabs(atan2f(q.y,q.x+.02f))*.09f;v=q.z;};return P;}
  bool want(const std::string&n){return only.empty()||n.find(only)!=std::string::npos;}
  void save(const std::string&n,std::vector<Part> P,const Sdf*under=nullptr){Mesh M;std::vector<Sdf> all;for(auto&p:P)all.push_back(p.f);for(auto&p:P)add(M,net(p));if(under)all.push_back(*under);finish(M,all,.05f);size_t t=M.i.size()/3,k=std::min<size_t>(t,std::max<size_t>(700,t*42/100));O.write(n,B.id,M,k,std::max<size_t>(260,k/5),.6f);}
- void head(const std::string&n,Head h){if(!want(n))return;F e=s;Part P=part([h](V q){return h.skin(q);},{-.125f,-.105f,-.215f},{.122f,.105f,.130f},.0030f,[](V){return M_FACE;});V E0=E;P.warp=[=](int a,F t){F q=a==2?(t-E0.z)/e:t/e;if(a==0)return q>.050f?1.f:q>-.04f?1.7f:2.6f;if(a==1)return std::fabs(q)<.050f?1.05f:std::fabs(q)>.064f?1.35f:1.8f;return q>-.088f&&q<.028f?1.f:2.7f;};
+ void head(const std::string&n,Head h){if(!want(n))return;F e=s;Part P=part([h](V q){return h.skin(q);},{-.125f,-.105f,-.215f},{.122f,.105f,.130f},.0030f,[](V){return M_FACE;});V E0=E;P.warp=[=](int a,F t){
+    // Spend samples on the exposed edges of the eyes and lips.
+    F q=a==2?(t-E0.z)/e:t/e;
+    if(a==0)return q>.060f?.47f:q>.043f?.75f:q>-.04f?1.8f:2.6f;
+    if(a==1)return std::fabs(q)<.047f?.51f:std::fabs(q)>.064f?1.35f:1.1f;
+    return std::fabs(q)<.012f || std::fabs(q+.064f)<.018f?.43f:q>-.112f&&q<.028f?.82f:2.3f;
+  };
   Mesh M;add(M,net(P));std::vector<Sdf> all{P.f,[=](V p){return h.eyes(L(p))*s;}};
   for(int side=-1;side<=1;side+=2){V c=h.eyeC(side);F R=h.eyeR();
    for(int lid=0;lid<2;lid++){Mesh K;int nu=lid?10:12,nv=lid?6:10;for(int j=0;j<=nv;j++)for(int i=0;i<=nu;i++){Vtx v;V d;F az=mix(-1.45f,1.45f,i/(F)nu)+side*.10f,el=lid?mix(.40f,1.50f,j/(F)nv):mix(-1.2f,1.2f,j/(F)nv);d={cosf(el)*cosf(az),cosf(el)*sinf(az),sinf(el)};F r=lid?R+.0010f:R;v.n=d;v.p=E+(c+d*r)*s;v.k.w[HEAD]=1;v.m=lid?M_LID:M_EYE;v.u=side;v.v=lid;v.ao=1;K.v.push_back(v);}
      for(int j=0;j<nv;j++)for(int i=0;i<nu;i++){uint32_t a=j*(nu+1)+i,b=a+1,c2=a+nu+1,d2=c2+1;for(uint32_t q:{a,b,d2,a,d2,c2})K.i.push_back(q);}add(M,K);}}
-  finish(M,all,.05f);for(auto&v:M.v)if(v.m==M_EYE)v.ao=std::max(v.ao,.55f);O.write(n,B.id,M,9800,1500,1.6f);}
+  finish(M,all,.05f);for(auto&v:M.v)if(v.m==M_EYE)v.ao=std::max(v.ao,.55f);O.write(n,B.id,M,12100,1500,1.6f);}
 };
 inline F cran(V q,const Head&h){q.y=std::fabs(q.y);F d=ell(q,{-.018f,0,.036f+.002f*h.child},{.0960f,.0755f+.002f*h.child,.0800f});d=smin(d,ell(q,{-.045f,0,.012f},{.062f,.064f,.062f}),.03f);d=smin(d,ell(q,{.026f,0,.030f},{.057f,.0615f,.050f}),.03f);d=smin(d,ell(q,{-.040f,0,-.040f},{.052f,.050f,.045f}),.03f);d=smin(d,cone(q,{-.030f,0,-.055f},{-.040f,0,-.200f},.0500f,.0510f),.03f);return d;}
 inline F strands(V q,F amp,F curl=0){F top=ss(.055f,.100f,q.z);F g=mix(q.x*.80f-q.z*.60f,q.x*.42f+q.y*.90f,top),l=mix(-q.x*.6f-q.z*.8f,-q.x*.9f+q.y*.42f,top);F side=q.y<0?7.f:0;F n=noise(V(g*250+1.6f*noise(V(l*30,g*20,side)),l*24,side))*.42f+noise(V(g*92+noise(V(l*22,g*14,3)),l*13,side+4))*.95f;n=n*(1-curl)+curl*(noise(q*85)*1.5f+noise(q*170)*.6f);return n*amp;}
@@ -38,7 +44,11 @@ inline void heads(Out&O,const Body&M,const Body&W,const Body&C,const std::string
  auto skinOf=[](const HeadGear&g,Head h)->Sdf{V E=g.E;F s=g.s;return [=](V p){return h.skin((p-E)*(1/s),false)*s;};};
  Sdf um=skinOf(m,A),uw=skinOf(w,Wm),uc=skinOf(c,Ch);
  typedef std::function<F(F)> Line;
- auto shell=[](Head h,Cur line,F th,F top,F amp,F curl,F zmax){return [=](V q){F f=std::fabs(atan2f(q.y,q.x+.012f));F l=line(f)+.0035f*noise(V(f*22,q.y>0,1));F t=(th+top*ss(.02f,.095f,q.z)+.006f*(top>.006f)*expf(-powf((q.x-.055f)/.035f,2))*ss(.05f,.09f,q.z))*(.16f+.84f*ss(-.002f,.022f,q.z-l));F d=cran(q,h)-t+strands(q,amp,curl)*ss(0,.012f,q.z-l+.006f);d=smax(d,l-q.z,.0035f);if(zmax<.3f)d=smax(d,q.z-zmax-.035f*ss(1.7f,3.0f,f),.006f);return d;};};
+ auto shell=[](Head h,Cur line,F th,F top,F amp,F curl,F zmax){return [=](V q){F f=std::fabs(atan2f(q.y,q.x+.012f));F l=line(f)+.0035f*noise(V(f*22,q.y>0,1));
+   F sweep=ss(.3f,.9f,q.x*10)*ss(.05f,.10f,q.z);
+   l+=sweep*(.005f*sinf(q.y*90+1.2f)-.007f*ss(.005f,.048f,q.y));
+   F t=(th+top*ss(.02f,.095f,q.z)+.006f*(top>.006f)*expf(-powf((q.x-.055f)/.035f,2))*ss(.05f,.09f,q.z))*(.16f+.84f*ss(-.002f,.022f,q.z-l));F curlFront=sweep*top*(.45f+.35f*sinf(q.y*88+q.z*40));
+   F d=cran(q,h)-t-curlFront+strands(q,amp,curl)*ss(0,.012f,q.z-l+.006f);d=smax(d,l-q.z,.0035f);if(zmax<.3f)d=smax(d,q.z-zmax-.035f*ss(1.7f,3.0f,f),.006f);return d;};};
  Cur men{{0,.064f},{.45f,.062f},{.80f,.049f},{1.10f,.018f},{1.30f,-.020f},{1.42f,-.018f},{1.52f,.014f},{1.90f,.016f},{2.10f,-.006f},{2.40f,-.050f},{3.1416f,-.070f}},
      rece{{0,.088f},{.45f,.092f},{.75f,.076f},{1.05f,.030f},{1.30f,-.018f},{1.42f,-.016f},{1.52f,.014f},{1.90f,.016f},{2.10f,-.006f},{2.40f,-.048f},{3.1416f,-.066f}},
      bald{{0,.30f},{.70f,.30f},{.95f,.060f},{1.15f,.018f},{1.30f,-.014f},{1.42f,-.014f},{1.52f,.014f},{1.90f,.016f},{2.10f,-.006f},{2.40f,-.050f},{3.1416f,-.068f}},
@@ -54,9 +64,12 @@ inline void heads(Out&O,const Body&M,const Body&W,const Body&C,const std::string
  one(m,"m_bald",shell(A,bald,.0062f,.0f,.0020f,0,.050f),lo,hi,.0048f,hair,&um);
  one(c,"c_boy",shell(Ch,boy,.0085f,.0150f,.0026f,0,1),lo,hi,.0050f,hair,&uc);
  one(c,"c_crop",shell(Ch,men,.0045f,.0060f,.0014f,.2f,1),lo,hi,.0052f,hair,&uc);
- auto curtain=[](Head h,Cur line,F end,F curl,F bang){return [=](V q){F f=std::fabs(atan2f(q.y,q.x+.012f));F l=line(f)+.003f*noise(V(f*24,q.y>0,1));F t=(.0090f+.0110f*ss(.02f,.095f,q.z))*(.22f+.78f*ss(-.002f,.02f,q.z-l));F part=.0045f*expf(-powf((q.y+.012f)/.0045f,2))*ss(.03f,.06f,q.z);
+ auto curtain=[](Head h,Cur line,F end,F curl,F bang){return [=](V q){F f=std::fabs(atan2f(q.y,q.x+.012f));F l=line(f)+.003f*noise(V(f*24,q.y>0,1));
+   // Face-framing waves, with one side tucked back.
+   l+=(.008f*sinf(2.0f+q.y*65)+.002f*sinf(q.y*219))*ss(0,.05f,q.x);
+   F t=(.0090f+.0110f*ss(.02f,.095f,q.z))*(.22f+.78f*ss(-.002f,.02f,q.z-l));F part=.0045f*expf(-powf((q.y+.012f)/.0045f,2))*ss(.03f,.06f,q.z);
    F gv=noise(V(f*26+1.3f*noise(V(q.z*18,f*4,2)),q.z*7,q.y>0))*.0030f+noise(V(f*75,q.z*12,q.y>0))*.0014f;F s1=mix(strands(q,.0018f),gv,ss(.06f,.02f,q.z));F d=cran(q,h)-t+s1+part;d=smax(d,l-q.z,.004f);
-   F z=cl(q.z,end,.03f);F k=ss(.02f,end,z);F a=mix(.082f,.074f+curl,k),b=mix(.0890f,.094f+curl,k);F cx=mix(-.026f,-.034f,k);F r=sqrtf(powf((q.x-cx)/a,2)+powf(q.y/b,2));F e=(r-1)*.08f+gv*1.3f;e=smax(e,end+.012f*sinf(f*9)*.4f-q.z,.012f);e=smax(e,q.z-.045f,.02f);F fr=mix(.030f,.012f,ss(-.02f,end,q.z));e=smax(e,q.x-fr+gv,.012f);F in=(sqrtf(powf((q.x-.020f)/.076f,2)+powf(q.y/.062f,2))-1)*.062f;if(q.z<.0f)e=smax(e,-std::max(in,q.z+.02f),.008f);
+   F z=cl(q.z,end,.03f);F k=ss(.02f,end,z);F a=mix(.082f,.074f+curl,k),b=mix(.0890f,.094f+curl,k);F cx=mix(-.026f,-.034f,k);F r=sqrtf(powf((q.x-cx)/a,2)+powf(q.y/b,2));F e=(r-1)*.08f+gv*1.3f;e=smax(e,end+.008f*sinf(f*9)+.012f*noise(V(f*11,2,q.y>0))-q.z,.012f);e=smax(e,q.z-.045f,.02f);F fr=mix(.035f,.020f,ss(-.02f,end,q.z))+.008f*sinf(q.z*48)+.008f*(q.y>0);e=smax(e,q.x-fr+gv,.012f);F in=(sqrtf(powf((q.x-.020f)/.076f,2)+powf(q.y/.062f,2))-1)*.062f;if(q.z<.0f)e=smax(e,-std::max(in,q.z+.02f),.008f);
    return smin(d,e,.014f);};};
  one(w,"w_long",curtain(Wm,fem,-.225f,.004f,0),{-.140f,-.118f,-.245f},hi,.0055f,hair,&uw);
  one(w,"w_bob",curtain(Wm,fem,-.105f,.006f,0),{-.140f,-.118f,-.125f},hi,.0052f,hair,&uw);
@@ -84,13 +97,17 @@ inline void heads(Out&O,const Body&M,const Body&W,const Body&C,const std::string
  one(m,"cap_knit",[=](V q){F r=.0014f*sinf(atan2f(q.y,q.x+.012f)*58);F l=.044f-.052f*ss(1.2f,2.4f,std::fabs(atan2f(q.y,q.x+.012f)));F t=.0080f+.0045f*(q.z-l<.028f)+.010f*ss(.07f,.12f,q.z);return smax(cran(q,A)-t+r,l-q.z,.005f);},{-.140f,-.110f,-.030f},{.110f,.110f,.150f},.0056f,cm,&um);
  one(m,"cap_ball",[=](V q){F l=.050f-.020f*ss(1.2f,2.4f,std::fabs(atan2f(q.y,q.x+.012f)));F d=smax(cran(q,A)-.011f-.008f*ss(.05f,.11f,q.z),l-q.z,.003f);F v=ell(roty(q-V(.125f,0,.050f),.16f),{0,0,0},{.066f,.062f,.0060f});return smin(d,v,.004f);},{-.140f,-.110f,.015f},{.205f,.110f,.155f},.0058f,cm,&um);
  one(m,"cap_cook",[=](V q){F r=sqrtf(powf((q.x+.014f)/.096f,2)+powf(q.y/.080f,2));F d=(r-1)*.085f+.0015f*sinf(atan2f(q.y,q.x)*24);d=smax(d,.050f-q.z,.003f);d=smax(d,q.z-.150f+.015f*r,.010f);return d;},{-.135f,-.105f,.035f},{.105f,.105f,.165f},.0060f,cm,&um);
- one(m,"cap_helmet",[=](V q){F d=ell(q,{-.012f,0,.052f},{.134f,.113f,.112f});d=smax(d,.050f-q.z,.003f);F br=ell(q,{-.002f,0,.050f},{.160f,.126f,.0075f});br=q.x>0?br:ell(q,{-.002f,0,.050f},{.142f,.122f,.0065f});d=smin(d,br,.006f);V p=q;p.y=std::fabs(p.y);F ri=smax(ell(q,{-.012f,0,.052f},{.139f,.118f,.119f}),std::min(std::fabs(q.y)-.0085f,std::fabs(p.y-.040f)-.005f),.003f);ri=smax(ri,.066f-q.z,.004f);return smin(d,ri,.004f);},{-.165f,-.140f,.035f},{.175f,.140f,.185f},.0062f,cm,&um);
+ one(m,"cap_helmet",[=](V q){F d=ell(q,{-.012f,0,.052f},{.134f,.113f,.112f});d=smax(d,.050f-q.z,.003f);F br=ell(q,{-.002f,0,.050f},{.160f,.126f,.0075f});br=q.x>0?br:ell(q,{-.002f,0,.050f},{.142f,.122f,.0065f});d=smin(d,br,.006f);V p=q;p.y=std::fabs(p.y);F ri=smax(ell(q,{-.012f,0,.052f},{.139f,.118f,.119f}),std::min(std::fabs(q.y)-.0085f,std::fabs(p.y-.040f)-.005f),.003f);ri=smax(ri,.066f-q.z,.004f);return smin(d,ri,.004f);},{-.165f,-.140f,.035f},{.175f,.140f,.185f},.0040f,cm,&um);
  // ---- moustaches and beards
  auto br=[](V){return (int)M_BEARD;};
- auto mous=[](F w,F t,F drop){return [=](V q){V p=q;p.y=std::fabs(p.y);F d=cone(p,{.0835f,.003f,-.0565f},{.0775f,.016f,-.0590f},t,t*.95f);d=smin(d,cone(p,{.0775f,.016f,-.0590f},{.0665f,w,-.0640f-drop},t*.95f,t*.30f),.004f);F a=q.y*(q.y<0?-1:1);return d+.0011f*sinf((a*.9f+q.z*.55f)*900+3*noise(q*90))+.0008f*noise(q*260);};};
- one(m,"mo_full",mous(.031f,.0074f,.004f),{.045f,-.042f,-.085f},{.105f,.042f,-.040f},.0030f,br,&um);
- one(m,"mo_thin",mous(.026f,.0048f,.001f),{.045f,-.040f,-.080f},{.100f,.040f,-.045f},.0028f,br,&um);
- auto beard=[=](F th){return [=](V q){F d=A.skin(q,false)-th*(.35f+.65f*ss(-.035f,-.075f,q.z))+.0016f*noise(V(q.y*230,q.x*120,q.z*38))+.0014f*noise(q*120);V p=q;p.y=std::fabs(p.y);F top=-.050f+.050f*ss(.030f,.062f,p.y)+.0f;d=smax(d,q.z-top,.004f);d=smax(d,-.128f-.0f-q.z,.012f);d=smax(d,-.004f-q.x+.0f,.008f);d=smax(d,-ell(p,{.090f,0,-.0660f},{.030f,.0275f,.0088f}),.003f);d=smax(d,-ell(p,{.095f,0,-.040f},{.03f,.022f,.0125f}),.003f);return d;};};
+ auto mous=[](F w,F t,F drop){return [=](V q){V p=q;p.y=std::fabs(p.y);F d=cone(p,{.0835f,.003f,-.0565f},{.0775f,.016f,-.0590f},t,t*.95f);d=smin(d,cone(p,{.0775f,.016f,-.0590f},{.0665f,w,-.0640f-drop},t*.95f,t*.30f),.004f);F a=q.y*(q.y<0?-1:1);return d+.00055f*sinf((a*.9f+q.z*.55f)*900+3*noise(q*90))+.0005f*noise(q*260);};};
+ one(m,"mo_full",mous(.031f,.0074f,.004f),{.045f,-.042f,-.085f},{.105f,.042f,-.040f},.00165f,br,&um);
+ one(m,"mo_thin",mous(.026f,.0048f,.001f),{.045f,-.040f,-.080f},{.100f,.040f,-.045f},.0015f,br,&um);
+ auto beard=[=](F th){return [=](V q){F d=A.skin(q,false)-th*(.35f+.65f*ss(-.035f,-.075f,q.z))+.0016f*noise(V(q.y*230,q.x*120,q.z*38))+.0014f*noise(q*120);V p=q;p.y=std::fabs(p.y);F top=-.050f+.042f*ss(.025f,.064f,p.y)-.016f*ss(0,.050f,q.x)*ss(.024f,.052f,p.y);d=smax(d,q.z-top,.004f);
+    // Follow the line of the jaw back to the ear instead of ending in a square block.
+    F jaw=-.124f+.040f*ss(.050f,-.005f,q.x);
+    d=smax(d,jaw-q.z,.012f);
+    d=smax(d,.004f-.007f*ss(-.08f,-.04f,q.z)-q.x,.010f);d=smax(d,-ell(p,{.090f,0,-.0660f},{.030f,.0275f,.0088f}),.003f);d=smax(d,-ell(p,{.095f,0,-.040f},{.03f,.022f,.0125f}),.003f);return d;};};
  one(m,"be_short",beard(.0052f),{-.03f,-.085f,-.145f},{.105f,.085f,.01f},.0042f,br,&um);
  one(m,"be_full",beard(.0145f),{-.03f,-.095f,-.160f},{.115f,.095f,.01f},.0044f,br,&um);
  // ---- glasses: thin wire, built directly

@@ -1,9 +1,10 @@
 // Everything in the starting town that is not a building of the game: trees,
 // garden walls, lamps, market stalls, parked cars, the railway.
-import { Container, Graphics, Sprite } from 'pixi.js';
+import { Container, Graphics, Sprite, type TextureSource } from 'pixi.js';
+import type { Sky } from './Sky';
 import type { IGameEngine } from '../core/contracts';
 import type { BuildingEntity } from '../core/types';
-import { TOWN_PLAN, TOWN_SKINS } from '../town/Town';
+import { TOWN_PLAN, TOWN_SKINS, wallJoints } from '../town/Town';
 import { tileToScreen } from './IsoMath';
 import { Art, type Box, overlaps, type TownArt } from './TownArt';
 import { TownPiece } from './TownPiece';
@@ -38,7 +39,7 @@ export class TownScenery {
   private marketGone = false;
   private built = false;
 
-  constructor(readonly art: TownArt, private readonly scene: Container) {
+  constructor(readonly art: TownArt, private readonly scene: Container, private readonly sky: Sky, private readonly noise: TextureSource) {
     this.shadows.label = 'townShadows';
     this.flat.label = 'townFlat';
     this.shadows.addChild(this.woods);
@@ -131,19 +132,6 @@ export class TownScenery {
 
   // --- Buildings ---------------------------------------------------------
 
-  /** Walls join their neighbours; a gate shows its barrier up or down. */
-  private joints(b: BuildingEntity): string[] {
-    if (b.skin === 'kapi') return [`kapi_${b.gateOrientation === 'nw_se' ? 'x' : 'y'}${b.gateOpen ? 1 : 0}`];
-    const at = (x: number, y: number) => this.wallTiles.has(y * 4096 + x), { tileX: x, tileY: y } = b;
-    const px = at(x + 1, y), nx = at(x - 1, y), py = at(x, y + 1), ny = at(x, y - 1), out: string[] = [];
-    if (px) out.push('dvr_px');
-    if (nx) out.push('dvr_nx');
-    if (py) out.push('dvr_py');
-    if (ny) out.push('dvr_ny');
-    if (!out.length) return ['dvr_px', 'dvr_nx'];
-    if (!((px && nx && !py && !ny) || (py && ny && !px && !nx))) out.push('dvr_post');
-    return out;
-  }
   private readonly wallTiles = new Set<number>();
   private wallStamp = '';
 
@@ -241,7 +229,7 @@ export class TownScenery {
   drawHouse(b: BuildingEntity, zoom: number, night: number, time: number): number {
     const h = this.house(b), art = h.piece.art, done = b.constructed, k = done ? 1 : Math.max(0, Math.min(1, b.buildProgress));
     if (b.skin === 'duvar' || b.skin === 'kapi') {
-      const names = this.joints(b), key = names.join();
+      const names = wallJoints(b, this.wallTiles), key = names.join();
       if (key !== h.join) {
         h.join = key;
         for (const p of h.parts) p.piece.destroy();
@@ -261,7 +249,7 @@ export class TownScenery {
         if (h.piece.shade) h.piece.shade.alpha = 1;
       }
       h.piece.tint(flash);
-      h.piece.lights(night);
+      h.piece.finish(zoom, night, this.sky, this.noise);
       for (const p of h.parts) p.piece.show(true);
       return -art.top;
     }

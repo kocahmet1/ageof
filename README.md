@@ -16,6 +16,27 @@ npm run build
 Then start `Play.cmd` on Windows, or run `npm run preview` and open the address it shows. After changing the code,
 run `npm run build` again, because `Play.cmd` plays the built game in `dist`.
 
+## Walking around the Turkish town
+
+Start as Türkiye with the town already built. Point at a street and keep zooming in, or centre the camera
+over the town and press **F2**. The street view follows the simulation. You can watch the workers and
+townspeople while walking freely. Leave with **Esc**, **F2** or the mouse wheel to return to the map
+at your new position.
+
+To walk as a worker inside a place, select the worker on the map and right-click the destination.
+During a visit, use **F**, **Göz hizası** or zoom all the way in. Press **F** again to return to the
+outside camera. With no worker selected, the first-person camera can explore the place on its own.
+
+| Control | Action |
+| --- | --- |
+| W / A / S / D | Walk relative to the camera |
+| Hold Shift | Move faster |
+| Drag the mouse or use arrow keys | Look around |
+| Esc | Return to the strategy map |
+
+The close-up views need WebGL 2. High quality keeps the full detail setting. Auto adjusts resolution
+to frame rate and Low skips the extra lighting pass. Turn off camera shake to remove walking sway.
+
 ## Working on it
 
 | Command | What it does |

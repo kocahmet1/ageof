@@ -27,9 +27,9 @@ struct Head{
   d=smin(d,ell(q,{.044f,.0415f,-.0225f},{.022f,.019f,.016f}),.022f);                              // cheekbone
   d=smin(d,ell(q,{.0465f,.0315f,-.043f},{.0225f+.002f*child,.0215f+.004f*fat,.0235f+.006f*(fat+child*.8f+cheek)}),.024f);           // cheek
   d=smin(d,ell(q,{.0575f,0,-.062f},{.0225f,.0290f,.0225f}),.020f);                                  // muzzle
-  F br=(.0056f+.0034f*(1-female)*(1-child))*brow;
+  F br=(.0050f+.0024f*(1-female)*(1-child))*brow;
   d=smin(d,cone(q,{.0790f-.002f*child,.012f,.0195f+.002f*(female+child)},{.0650f,.044f,.0225f},br*.90f,br*.8f),.016f);                     // brow
-  if(fat>.3f)d=smin(d,ell(q,{.020f,0,-.112f},{.045f,.040f,.020f*fat}),.03f);
+  d=smin(d,ell(q,{.020f,0,-.095f},{.043f,.040f,.013f+.007f*fat}),.026f);
   // eye socket, eyeball and lids
   V e=eyeC(1);F R=eyeR();
   d=smax(d,-ell(q,{.0885f,.0305f*eyeGap,.0015f},{.0165f,.0200f,.0135f}),.016f);
@@ -41,9 +41,9 @@ struct Head{
    F lidu=smax(lid-puff*(1-.6f*child),-(lz-up),.0012f),lidl=smax(lid+.0002f-.0006f*age*expf(-powf((lz+.0095f)/.003f,2)),(lz-lo),.0012f);
    F ends=ell(q,{e.x-.001f,e.y,0},{R*1.05f,R*1.25f,R*1.2f});(void)ends;
    F open=std::max(std::max(-(up-lz),0.f),0.f);(void)open;
-   F hole=smax(smax(lz-up,lo-lz,.001f),len(o)-(R+.006f),.001f);      // the opening itself, cut through any skin in front
+   F hole=smax(smax(lz-up,lo-lz,.0017f),len(o)-(R+.0038f),.002f);      // the opening itself, cut through any skin in front
    d=smin(d,smin(lidu,lidl,.0006f),.0055f);
-   d=smax(d,-hole,.0011f);}
+   d=smax(d,-hole,.0017f);}
   // nose
   F nl=noseL*(1-.22f*child-.05f*female),nw=noseW*(1-.10f*female-.05f*child);
   F tipx=.0735f+.0275f*nl,tipz=-.0355f-.002f*(nl-1)*4+.002f*female;
@@ -53,7 +53,7 @@ struct Head{
   n=smin(n,ell(q,{tipx-.0135f,.0122f*nw,tipz-.0048f},{.0098f,.0062f*nw,.0072f}),.0065f);            // wings
   n=smin(n,cone(q,{tipx-.004f,0,tipz-.0075f},{.0745f,0,-.0475f},.0040f,.0045f),.004f);               // septum
   d=smin(d,cone(q,{.0615f,0,.010f},{.0665f+.004f*nl,0,-.0360f},.0125f,.0185f*nw),.012f);              // behind the nose
-  d=smin(d,n,.0115f);
+  d=smin(d,n,.0165f);
   d=smax(d,-ell(q,{tipx-.0095f,.0062f*nw,tipz-.0118f},{.0058f,.0031f*nw,.0055f}),.0022f);          // nostrils
   d=smax(d,-cone(q,{tipx-.0150f,.0205f*nw,tipz-.0055f},{tipx-.0190f,.0190f*nw,tipz+.006f},.0008f,.0004f),.0050f); // crease round the wing
   // mouth
@@ -62,9 +62,9 @@ struct Head{
   F fx=.0810f;
   F ul=cone(q,{fx-.0004f,0,mz+.0030f},{fx-.0002f,.0058f,mz+.0042f},.0036f*lt,.0036f*lt);ul=smin(ul,cone(q,{fx-.0002f,.0058f,mz+.0042f},c,.0036f*lt,.0012f),.002f);
   F ll=cone(q,{fx-.0008f,0,mz-.0050f},{fx-.0026f,.0090f,mz-.0043f},.0050f*lt,.0044f*lt);ll=smin(ll,cone(q,{fx-.0026f,.0090f,mz-.0043f},c,.0044f*lt,.0011f),.002f);
-  d=smin(d,ul,.0052f);d=smin(d,ll,.0050f);
+  d=smin(d,ul,.0078f);d=smin(d,ll,.0076f);
   F slit=cone(q,{fx+.0035f,0,mz-.0004f},{fx+.0002f,.0095f,mz+.0002f},.0010f,.0010f);slit=std::min(slit,cone(q,{fx+.0002f,.0095f,mz+.0002f},{c.x+.0035f,c.y+.001f,c.z},.0010f,.0008f));
-  d=smax(d,-slit,.0030f);
+  d=smax(d,-slit,.0050f);
   d=smax(d,-cone(q,{.0880f,0,mz+.0115f},{.0905f,0,mz+.0195f},.0022f,.0018f),.0050f);                  // philtrum
   d=smax(d,-ell(q,{.0880f,0,mz-.0160f},{.0075f,.0150f,.0042f}),.0100f);                            // under the lip
   // folds of age

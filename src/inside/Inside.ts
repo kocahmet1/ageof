@@ -3,7 +3,10 @@ import type { IGameEngine } from '../core/contracts';
 import type { UnitEntity } from '../core/types';
 import type { PlaceKind, TownPlace } from '../town/Places';
 import type { DaylightMode } from '../sim/DayCycle';
+import { graphics } from '../render/GraphicsSettings';
 import { Stage, type Light } from './Stage';
+import { Street } from './Street';
+import { WalkCamera, walkStep } from './Walk';
 import { Wardrobe } from './People';
 import { Place, Props, type Seat, type Stand } from './Place';
 import { Actor, Live } from './Live';
@@ -21,7 +24,7 @@ export interface InsideHooks {
   /** The worker has walked out of the door. */
   onLeft(unitId: number): void;
   /** Back to the map; the worker stays where he is. */
-  onClosed(): void;
+  onClosed(street?: { x: number; y: number }): void;
   daylight(): DaylightMode;
   volume(): number;
 }
@@ -52,6 +55,8 @@ export class InsideView {
   private readonly note = document.createElement('div');
   private opened = 0;
   private stage: Stage | null = null;
+  private loadingPeople?: Promise<Wardrobe>;
+  private loadingProps?: Promise<Props>;
   private props: Props | null = null;
   private wardrobe: Wardrobe | null = null;
   private place: Place | null = null;
@@ -64,6 +69,11 @@ export class InsideView {
   private kids = false;
   private readonly tv = new Television();
   private readonly murmur = new Murmur();
+  private readonly pov = new WalkCamera();
+  private firstPerson = false;
+  private readonly controls = document.createElement('div');
+  private district: Street | null = null;
+  private street: Street | null = null;
   private yaw = 0; private pitch = 0.4; private dist = 6;
   private wantDist = 6;
   /** Where the camera drifts by itself, until the player takes it. */
@@ -91,7 +101,9 @@ export class InsideView {
   constructor(host: HTMLElement, private readonly hooks: InsideHooks) {
     this.root.className = 'inside'; this.canvas.className = 'inside-canvas'; this.veil.className = 'inside-veil'; this.bubbles.className = 'inside-bubbles'; this.bar.className = 'inside-bar'; this.title.className = 'inside-title'; this.tip.className = 'inside-tip'; this.score.className = 'inside-score'; this.score.style.display = 'none';
     this.note.className = 'inside-note'; this.note.setAttribute('role', 'status');
-    this.root.append(this.canvas, this.bubbles, this.score, this.note, this.title, this.bar, this.tip, this.veil);
+    this.controls.className = 'inside-controls';
+    this.controls.textContent = 'WASD  Yürü   ·   Sürükle  Bak   ·   Shift  Hızlan';
+    this.root.append(this.canvas, this.controls, this.bubbles, this.score, this.note, this.title, this.bar, this.tip, this.veil);
     host.append(this.root);
     const c = this.canvas;
     c.addEventListener('pointerdown', (e) => { this.drag = { x: e.clientX, y: e.clientY, moved: false, id: e.pointerId }; c.setPointerCapture(e.pointerId); });
@@ -101,29 +113,56 @@ export class InsideView {
       const dx = e.clientX - d.x, dy = e.clientY - d.y;
       if (!d.moved && Math.hypot(dx, dy) < 6) return;
       d.moved = true; this.drift = null; d.x = e.clientX; d.y = e.clientY;
+      if (this.firstPerson) { this.pov.look(dx, dy); return; }
       this.yaw -= dx * 0.0062; this.pitch = clamp(this.pitch + dy * 0.0048, 0.04, 1.3);
     });
-    const up = (e: PointerEvent) => { const d = this.drag; this.drag = null; if (d && !d.moved && e.type === 'pointerup') this.click(e); };
+    const up = (e: PointerEvent) => { const d = this.drag; this.drag = null; if (!this.street && d && !d.moved && e.type === 'pointerup') this.click(e); };
     c.addEventListener('pointerup', up); c.addEventListener('pointercancel', up);
     c.addEventListener('pointerleave', () => { this.hover = null; });
     c.addEventListener('contextmenu', (e) => e.preventDefault());
-    c.addEventListener('wheel', (e) => { e.preventDefault(); this.wantDist = clamp(this.wantDist * (e.deltaY < 0 ? 1 / 1.13 : 1.13), 1.25, this.place?.d.outdoor ? 15 : 9.5); }, { passive: false });
+    c.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      if (!e.deltaY || !this.covering || this.closing) return;
+      if (this.street) { if (e.deltaY > 0) this.close(); return; }
+      if (this.firstPerson) { if (e.deltaY > 0) this.toggleView(); return; }
+      if (this.wantDist <= 1.25 && e.deltaY < 0) this.toggleView();
+      else this.wantDist = clamp(this.wantDist * (e.deltaY < 0 ? 1 / 1.13 : 1.13), 1.25, this.place?.d.outdoor ? 15 : 9.5);
+    }, { passive: false });
+    window.addEventListener('blur', () => { this.keys.clear(); this.drag = null; });
     window.addEventListener('keydown', this.onKey, true);
     window.addEventListener('keyup', (e) => { this.keys.delete(e.code); }, true);
   }
   private readonly keys = new Set<string>();
   private readonly onKey = (e: KeyboardEvent): void => {
     if (!this.isOpen || (e.target instanceof HTMLElement && /INPUT|TEXTAREA/.test(e.target.tagName))) return;
+    if (e.code === 'F2') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (!e.repeat && this.street) this.close();
+      return;
+    }
     if (/^F\d+$/.test(e.key) || e.ctrlKey || e.metaKey) return;
     e.stopImmediatePropagation(); e.preventDefault();
     this.keys.add(e.code);
     if (e.key === 'Escape') this.close();
+    if (e.code === 'KeyF' && !e.repeat) this.toggleView();
   };
 
+  private getStage(): Stage {
+    return this.stage ??= new Stage(this.canvas, graphics.current.quality === 'low' ? 1024 : 2048);
+  }
+
+  private async people(): Promise<void> {
+    const gl = this.getStage().gl;
+    // A worker can arrive before preloading finishes. Share that request.
+    this.wardrobe = await (this.loadingPeople ??= Wardrobe.load(gl, `${BASE}/people.bin.gz`)
+      .catch(e => { this.loadingPeople = undefined; throw e; }));
+  }
+
   private async tools(): Promise<void> {
-    if (!this.stage) this.stage = new Stage(this.canvas, 2048);
-    const gl = this.stage.gl;
-    [this.props, this.wardrobe] = await Promise.all([this.props ?? Props.load(gl, BASE), this.wardrobe ?? Wardrobe.load(gl, `${BASE}/people.bin.gz`)]);
+    const gl = this.getStage().gl;
+    const [, props] = await Promise.all([this.people(), this.loadingProps ??= Props.load(gl, BASE)
+      .catch(e => { this.loadingProps = undefined; throw e; })]);
+    this.props = props;
   }
   /** Fetches what every place needs, ahead of time. */
   async prepare(): Promise<void> { try { await this.tools(); } catch (e) { this.lastError = String(e); } }
@@ -134,12 +173,50 @@ export class InsideView {
     return type.startsWith('apartman') ? `ev_apt${v}` : `ev_konak${v}`;
   }
 
+  private begin(engine: IGameEngine, name: string): void {
+    this.isOpen = true; this.closing = false; this.covering = false; this.engine = engine;
+    this.firstPerson = false; this.street = null; this.hover = this.drag = null; this.keys.clear();
+    this.opened = engine.tick; this.canvas.style.cursor = "default";
+    this.opening = this.slow = this.frames = 0; this.scale = 1; this.lastError = '';
+    this.root.classList.add('on'); this.root.classList.remove('pov');
+    this.veil.classList.remove('clear'); this.veil.textContent = name;
+    this.bar.replaceChildren(); this.barState = ''; this.title.replaceChildren(); this.note.textContent = '';
+    this.score.style.display = 'none'; this.score.textContent = '';
+  }
+
+  async openStreet(engine: IGameEngine, tx: number, ty: number): Promise<boolean> {
+    if (this.isOpen || !engine.config.townOrigin) return false;
+    this.begin(engine, 'Sokak görünümü');
+    this.unitId = null; this.town = null;
+    try {
+      const stage = this.getStage();
+      const [, street] = await Promise.all([this.people(), this.district ?? Street.load(stage.gl)]);
+      this.district = street;
+      if (this.closing || !this.isOpen) return false;
+      street.start(engine, stage, this.pov, tx, ty);
+      this.street = street;
+      this.firstPerson = true;
+      this.root.classList.add('pov');
+      this.title.append(Object.assign(document.createElement('b'), { textContent: 'Sokak görünümü' }),
+        Object.assign(document.createElement('span'), { className: 'inside-hour' }));
+      const back = document.createElement('button');
+      back.textContent = 'Haritaya dön'; back.className = 'map'; back.onclick = () => this.close();
+      this.bar.append(back);
+      return true;
+    } catch (e) {
+      this.lastError = String(e); console.error('Street view:', e);
+      this.isOpen = false; this.root.classList.remove('on');
+      return false;
+    }
+  }
+
   async open(engine: IGameEngine, town: TownPlace, unitId: number | null): Promise<boolean> {
     if (this.isOpen) return false;
-    this.isOpen = true; this.closing = false; this.covering = false; this.engine = engine; this.town = town; this.unitId = unitId;
-    this.root.classList.add('on'); this.veil.classList.remove('clear'); this.veil.textContent = town.name; this.bar.replaceChildren(); this.barState = ''; this.title.replaceChildren(); this.opening = 0;
+    this.begin(engine, town.name);
+    this.town = town; this.unitId = unitId;
     try {
       await this.tools();
+      if (this.closing || !this.isOpen) return false;
       const b = engine.buildings.get(town.buildingId), u = unitId === null ? undefined : engine.units.get(unitId);
       // whose home is it?
       this.family = ''; this.guest = false;
@@ -149,8 +226,9 @@ export class InsideView {
       }
       const key = hash(this.family || town.id), file = InsideView.fileFor(town.kind, b?.type ?? '', key), stage = this.stage!;
       this.place?.dispose();
-      this.place = await Place.load(stage, BASE, file, this.props!, (navigator as { deviceMemory?: number }).deviceMemory !== undefined && (navigator as { deviceMemory?: number }).deviceMemory! <= 2);
-      if (!this.isOpen) return false;
+      const room = await Place.load(stage, BASE, file, this.props!, (navigator as { deviceMemory?: number }).deviceMemory !== undefined && (navigator as { deviceMemory?: number }).deviceMemory! <= 2);
+      if (this.closing || !this.isOpen) { room.dispose(); return false; }
+      this.place = room;
       stage.swap.fill(1);
       if (town.kind === 'ev') { stage.swap.set(choose(WALLS, key, 1), 3); stage.swap.set(choose(CLOTHS, key, 2), 6); stage.swap.set(choose(DRAPES, key, 3), 9); }
       const d = this.place.d;
@@ -235,6 +313,7 @@ export class InsideView {
 
   /** Turns the view round to his face once he has settled. */
   private face(yaw: number, off: number): void {
+    if (this.firstPerson) { this.pov.yaw = yaw; this.pov.pitch = 0.13; return; }
     const all = [off, -off, off + 0.45, -off - 0.45].map((q) => yaw + Math.PI + q), best = all.reduce((p, q) => (Math.abs(turn(this.yaw, q)) < Math.abs(turn(this.yaw, p)) ? q : p));
     this.drift = { yaw: best, pitch: 0.3 }; this.wantDist = Math.min(this.wantDist, 3.7);
   }
@@ -289,50 +368,134 @@ export class InsideView {
   close(gone = false): void {
     if (!this.isOpen || this.closing) return;
     this.closing = true;
+    const lastTile = this.street?.tile(this.pov);
     const me = this.live?.me;
     if (!gone && me && this.unitId !== null) this.left.set(this.unitId, { place: this.town!.id, spot: me.seat?.id ?? (me.stand && !me.inGame ? me.stand.id : null), act: me.doing?.act === 'play' ? 'stand' : me.doing?.act ?? 'stand', x: me.x, y: me.y });
     this.veil.textContent = ''; this.veil.classList.remove('clear'); this.murmur.stop();
     window.setTimeout(() => {
-      this.covering = false; this.isOpen = false; this.closing = false; this.live = null; this.keys.clear(); this.aimSpot = null;
-      this.place?.dispose(); this.place = null; this.root.classList.remove('on'); this.bubbles.replaceChildren(); this.tip.style.opacity = '0'; this.hooks.onClosed();
+      this.covering = false; this.isOpen = false; this.closing = false; this.live = null; this.aimSpot = null;
+      this.place?.dispose(); this.place = null; this.street = null; this.tags.clear(); this.keys.clear(); this.root.classList.remove('on'); this.bubbles.replaceChildren(); this.tip.style.opacity = '0'; this.hooks.onClosed(lastTile);
     }, 280);
   }
 
   // ------------------------------------------------------------------ every frame
   update(dt: number, sky: Sky, paused: boolean): void {
     const live = this.live, stage = this.stage, engine = this.engine;
-    if (!this.isOpen || !live || !stage || !engine || !this.place) return;
+    if (!this.isOpen || !stage || !engine) return;
+    if (this.street) {
+      if (this.closing) return;
+      this.street.update(engine, stage, this.wardrobe!, this.pov, this.keys, dt, sky.hour, sky.night, this.light);
+      this.render(stage, dt);
+      this.status(sky.hour);
+      return;
+    }
+    if (!live || !this.place) return;
     if (!this.closing) {
       const target = engine.tick / 20, step = paused ? 0 : Math.min(0.1, dt) * clamp(engine.gameSpeed, 0.5, 2);
       // the clock runs smoothly between the steps of the game
       this.clock += step; if (Math.abs(target - this.clock) > 0.6) this.clock = target; else this.clock += (target - this.clock) * 0.05;
       const u = this.unitId === null ? undefined : engine.units.get(this.unitId);
       if (this.unitId !== null && (!u || (!u.visit?.inside && live.me && !live.me.leaving))) { this.close(); return; }
+      if (this.firstPerson) this.steer(live, this.place, dt, step);
       live.mix = this.mix; live.tick(this.clock); live.update(this.clock, Math.max(1e-4, step));
       this.sky = sky; this.relight(false);
       if (this.place.d.tv && this.tv.draw(this.clock, lifeHour(this.clock * 20, this.hooks.daylight()), this.kids, hash(this.town!.id))) stage.show(this.tv.canvas);
       if (this.tv.goalAt > this.clock - 0.2 && this.town!.kind === 'kahve') { this.tv.goalAt -= 1; for (const a of live.actors) if (!a.own && a.doing?.act !== 'waiter' && dice(a.who.seed, 4) > 0.4) live.gesture(a, a.seat ? 'clapping' : 'cheer', this.clock, 2.4); const a = live.actors.find((q) => !q.own); if (a) live.say(a, 'GOOOL!', this.clock); }
     }
-    this.camera(dt);
-    const r = this.root.getBoundingClientRect(); this.pace(dt, r.width * r.height);
-    stage.resize(r.width, r.height, this.scale);
-    stage.draw({ eye: this.eye, at: this.at, fov: this.fov }, this.light);
-    this.opening++;
-    if (this.opening === 3) { this.covering = true; this.veil.classList.add('clear'); }
+    if (this.firstPerson) {
+      const me = live.me;
+      if (me) {
+        const head = me.head();
+        this.pov.move(head[0], head[1], dt);
+        this.pov.z = lerp(this.pov.z, head[2] + 0.06 * me.body.look.size, 1 - Math.exp(-dt * 11));
+      }
+    } else this.camera(dt);
+    this.render(stage, dt);
     this.overlay(live);
     let talkers = 0; for (const a of live.actors) if (this.clock < a.talkUntil) talkers++;
     this.murmur.update(paused ? 0 : Math.min(5, talkers + (live.actors.length > 8 ? 2 : 0)));
     for (const n of live.noises.splice(0)) this.murmur.play(n.kind, clamp(1.6 / (1 + Math.hypot(n.at[0] - this.at[0], n.at[1] - this.at[1]) * 0.45)));
   }
-  private readonly fov = 0.74;
+  private render(stage: Stage, dt: number): void {
+    const r = this.root.getBoundingClientRect(); this.pace(dt, r.width * r.height);
+    stage.resize(r.width, r.height, this.scale);
+    const quality = graphics.current.quality;
+    const enhance = quality !== 'low' && (quality !== 'auto' || this.scale >= .7);
+    if (this.firstPerson) {
+      const lens = this.pov.lens();
+      this.eye = lens.eye; this.at = lens.at;
+      stage.draw({ ...lens, viewer: this.live?.me?.body }, this.light, this.street ?? undefined, enhance);
+    } else stage.draw({ eye: this.eye, at: this.at, fov: this.fov }, this.light, undefined, enhance);
+    this.opening++;
+    if (this.opening === 3) { this.covering = true; this.veil.classList.add('clear'); }
+  }
+
+  private get fov(): number { return this.firstPerson ? 1.04 : 0.74; }
+
+  private toggleView(): void {
+    const live = this.live, place = this.place;
+    if (!live || !place || this.closing) return;
+    this.firstPerson = !this.firstPerson;
+    this.root.classList.toggle('pov', this.firstPerson);
+    this.drift = null; this.barState = '';
+    const me = live.me;
+    if (!this.firstPerson) {
+      if (me) me.manualSpeed = 0;
+      this.pitch = .28; this.yaw = this.pov.yaw;
+      this.dist = this.wantDist = me ? 2.6 : place.d.cam.dist;
+      this.at = me ? [me.x, me.y, me.seat ? .95 : me.height * .78] :
+        place.d.outdoor ? [0,0,.9] : [place.d.size[0]*.5,place.d.size[1]*.5,.9];
+    } else if (me) {
+      const head = me.head();
+      this.pov.start(head[0],head[1],me.yaw,head[2] + .06 * me.body.look.size);
+    } else {
+      const door = place.d.door;
+      const [x,y] = place.near(...door.in);
+      this.pov.start(x,y,door.yaw);
+    }
+  }
+
+  private steer(live: Live, place: Place, dt: number, step: number): void {
+    const cam = this.pov, me = live.me;
+    cam.turn(this.keys, dt);
+    if (me) me.manualSpeed = 0;
+    if (me?.leaving || me?.inGame || me?.slide || (me && !step)) return;
+    if (!this.keys.has('KeyW') && !this.keys.has('KeyA') && !this.keys.has('KeyS') && !this.keys.has('KeyD')) return;
+    const x = me?.x ?? cam.x, y = me?.y ?? cam.y;
+    const fast = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+    const speed = fast ? 2.65 : 1.36;
+    const free = (px: number, py: number) => {
+      if (!place.free[place.cell(px,py)]) return false;
+      return live.actors.every(a => a === me || a.hidden || a.gone ||
+        Math.hypot(px-a.x,py-a.y) >= Math.min(.43,Math.hypot(x-a.x,y-a.y)));
+    };
+    const [nx,ny] = walkStep(x,y,cam.yaw,this.keys,speed*(me ? step : dt),free);
+    if (!me) { cam.move(nx,ny,dt); return; }
+    if (me.seat || me.stand) {
+      const out = me.seat?.out ?? me.stand?.way ?? place.near(x,y);
+      this.walk(...out); return;
+    }
+    // Let the entrance animation finish before taking control outside the nav grid.
+    if (!place.free[place.cell(x,y)]) return;
+    me.path.length = 0; me.wait = 0; me.arrive = null; me.doing = null; this.aimSpot = null;
+    if (nx === x && ny === y) return;
+    me.yaw += turn(me.yaw,Math.atan2(ny-y,nx-x)) * (1-Math.exp(-step*15));
+    me.x = nx; me.y = ny;
+    me.manualSpeed = Math.hypot(nx-x,ny-y)/step;
+  }
+
   /** Coarser pictures on slow machines. */
   private pace(dt: number, area: number): void {
-    const best = Math.min(window.devicePixelRatio || 1, 1.5, Math.sqrt(3.4e6 / Math.max(1, area)));
-    if (this.opening < 4) { this.scale = Math.min(best, this.scale > 0 ? Math.max(this.scale, 0.6) : best); return; }
+    const quality = graphics.current.quality;
+    const maximum = quality === 'low' ? 1 : quality === 'medium' ? 1.25 : 1.5;
+    const budget = quality === 'low' ? 1.1e6 : quality === 'medium' ? 2.1e6 : 3.4e6;
+    const best = Math.min(window.devicePixelRatio || 1, maximum, Math.sqrt(budget / Math.max(1, area)));
+    if (quality !== 'auto' || this.opening < 4) { this.scale = best; return; }
+    this.scale = Math.min(this.scale, best);
     this.slow += dt; this.frames++;
     if (this.frames < 40) return;
     const ms = (this.slow / this.frames) * 1000; this.slow = this.frames = 0;
-    if (ms > 27) this.scale = Math.max(0.5, this.scale * 0.86); else if (ms < 17.5 && this.scale < best) this.scale = Math.min(best, this.scale * 1.06);
+    if (ms > 27) this.scale = Math.min(best, Math.max(0.5, this.scale * 0.86)); else if (ms < 17.5 && this.scale < best) this.scale = Math.min(best, this.scale * 1.06);
   }
 
   private mix: [number, number] = [1, 0.3];
@@ -424,14 +587,22 @@ export class InsideView {
       const half = (el.offsetWidth / 2 + 10) / W;
       el.style.transform = `translate(-50%,-100%) translate(${(clamp(x, half, 1 - half) * W).toFixed(1)}px,${(clamp(y, 0.09, 0.95) * H).toFixed(1)}px)`; el.style.opacity = String(Math.min(1, (b.until - this.clock) * 4, (this.clock - b.since) * 6 + 0.2));
     }
+    this.status(lifeHour(this.clock * 20, this.hooks.daylight()));
+    this.point(live, W, H);
+  }
+  private status(h: number): void {
     // what happens in the town meanwhile and cannot wait
     let word = ''; const news = this.engine!.alerts; for (let i = news.length - 1; i >= 0 && !word; i--) { const n = news[i]; if (n.tick <= this.opened || this.engine!.tick - n.tick > 160) break; if (n.kind === 'danger' || n.kind === 'warning' || n.kind === 'victory') word = n.message; }
     if (this.note.textContent !== word) this.note.textContent = word;
+    const hour = this.title.querySelector('.inside-hour');
+    const label = String(Math.floor(h)).padStart(2,'0') + ':' + String(Math.floor(h%1*6)*10).padStart(2,'0');
+    if (hour && hour.textContent !== label) hour.textContent = label;
+  }
+  private point(live: Live, W: number, H: number): void {
     // what a click would do
     this.target = this.hover && !this.drag?.moved && !this.closing ? this.find(this.hover.x, this.hover.y) : null;
     const t = this.target; this.canvas.style.cursor = this.drag?.moved ? 'grabbing' : t && t.kind !== 'floor' && t.label ? 'pointer' : 'default';
     if (t && t.label && this.hover) { if (this.tip.textContent !== t.label) this.tip.textContent = t.label; this.tip.style.opacity = '1'; this.tip.style.transform = `translate(${(this.hover.x * W + 16).toFixed(0)}px,${(this.hover.y * H + 14).toFixed(0)}px)`; } else this.tip.style.opacity = '0';
-    const h = lifeHour(this.clock * 20, this.hooks.daylight()), label = `${String(Math.floor(h)).padStart(2, '0')}:${String(Math.floor((h % 1) * 6) * 10).padStart(2, '0')}`, hour = this.title.querySelector('.inside-hour'); if (hour && hour.textContent !== label) hour.textContent = label;
     const sc = live.game?.score() ?? ''; if (this.score.textContent !== sc) { this.score.textContent = sc; this.score.style.display = sc ? '' : 'none'; }
     this.buttons(live);
   }
@@ -470,6 +641,7 @@ export class InsideView {
       if (s && act !== 'sleep') list.push(['Ayağa kalk', () => { const o = s.out ?? [me.x, me.y]; this.walk(o[0], o[1]); }]);
       list.push([kind === 'saha' || kind === 'halisaha' || kind === 'pazar' || kind === 'bahce' ? 'Buradan ayrıl' : 'Dışarı çık', () => this.exit(), 'out']);
     }
+    list.push([this.firstPerson ? 'Dış kamera · F' : 'Göz hizası · F', () => this.toggleView()]);
     list.push(['Haritaya dön', () => this.close(), 'map']);
     // the buttons stay put while they say the same, so that no click is lost
     this.runs = list.map((q) => q[1]);

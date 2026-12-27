@@ -100,3 +100,17 @@ export function skinCovers(b: BuildingEntity, skin: TownSkin, x: number, y: numb
   const dx = x - (b.tileX + b.size * 0.5 + (b.offX ?? 0)), dy = y - (b.tileY + b.sizeY * 0.5 + (b.offY ?? 0));
   return skin.parts.some((p) => dx > p[0] - 0.1 && dx < p[2] + 0.1 && dy > p[1] - 0.1 && dy < p[3] + 0.1);
 }
+
+/** Walls join their neighbours; a gate shows its barrier up or down. */
+export function wallJoints(b: BuildingEntity, wallTiles: ReadonlySet<number>): string[] {
+  if (b.skin === 'kapi') return [`kapi_${b.gateOrientation === 'nw_se' ? 'x' : 'y'}${b.gateOpen ? 1 : 0}`];
+  const at = (x: number, y: number) => wallTiles.has(y * 4096 + x), { tileX: x, tileY: y } = b;
+  const px = at(x + 1, y), nx = at(x - 1, y), py = at(x, y + 1), ny = at(x, y - 1), out: string[] = [];
+  if (px) out.push('dvr_px');
+  if (nx) out.push('dvr_nx');
+  if (py) out.push('dvr_py');
+  if (ny) out.push('dvr_ny');
+  if (!out.length) return ['dvr_px', 'dvr_nx'];
+  if (!((px && nx && !py && !ny) || (py && ny && !px && !nx))) out.push('dvr_post');
+  return out;
+}

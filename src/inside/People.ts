@@ -1,6 +1,6 @@
 // The people of the close-up view: which body, clothes, face and hair somebody has, ready for the graphics card.
 import { unpack, type GL } from './gl';
-import { P, Skeleton, readRest, type Pose, type Rest } from './Skeleton';
+import { B, P, Skeleton, readRest, type Pose, type Rest } from './Skeleton';
 import type { V3 } from './math';
 
 export type BodyKind = 'man' | 'woman' | 'child';
@@ -26,6 +26,17 @@ export interface Look {
   age?: number;
   top: Cloth; top2?: Cloth; bottom: Cloth; shoes: Cloth; extra?: Cloth; scarf?: Cloth; cap?: Cloth; trim?: number;
 }
+
+// Match the eyelid and lip placement of each head in scripts/inside/people/heads.h.
+// Eye spacing, aperture, lip fullness and age of the sculpt.
+const FEATURES: Record<string, [number, number, number, number]> = {
+  hm1: [1, 1.1, 1.1, 0.02], hm2: [1.02, 1, 1, 0.1], hm3: [1.03, 0.95, 0.95, 0.35],
+  hm4: [0.98, 0.95, 0.8, 0.55], hm5: [1, 0.9, 0.7, 1], hm6: [1.03, 0.92, 0.8, 0.9],
+  hm7: [1, 1.15, 1.1, 0],
+  hw1: [1, 1.15, 1.12, 0], hw2: [1.01, 1.05, 1.02, 0.22], hw3: [1, 0.95, 0.8, 0.85],
+  hw4: [0.98, 1.18, 1.2, 0.02],
+  hc1: [1, 1.1, 1, 0], hc2: [1.02, 1.05, 1, 0], hc3: [1, 1.18, 1.1, 0],
+};
 
 interface MeshRef { type: BodyKind; vao: WebGLVertexArrayObject; count: number }
 const STRIDE = 24;
@@ -102,6 +113,9 @@ export class Body {
     set(5, look.top, 0x888888); set(6, look.top2, 0xe8e6e0); set(7, look.bottom, 0x333944); set(8, look.shoes, 0x2b2320);
     set(9, { color: look.shoes.second ?? 0x1c1a18, gloss: 0.15 }, 0); set(10, look.scarf, 0xc9b8a2); set(11, look.cap, 0x55504a); set(12, look.extra, 0x2b2b2e);
     set(13, { color: look.trim ?? 0x2a2622, gloss: 0.7 }, 0); set(14, { color: 0x3a2416, gloss: 0.4, pattern: 11 }, 0);
+    // The face and eye material slots use their pattern channels for facial details.
+    this.pat.set(FEATURES[look.head] ?? [1, 1, 1, 0], 4);
+    this.pat.set([rest.joints[B.THI_L][2], rest.joints[B.SHI_L][2], rest.upper, rest.fore], 8);
     this.pat[4 * 4 + 3] = look.grey ?? 0;
     const hc = rgb(look.hairColor);
     this.hair = [Math.sqrt(hc[0]), Math.sqrt(hc[1]), Math.sqrt(hc[2])];
@@ -113,6 +127,7 @@ export class Body {
     // hair that would stick out through a cap stays under it
     const capped = (this.look.wear ?? []).some((n) => n.startsWith('cap_') && !without.includes(n)), hair = capped && this.look.body === 'man' && w.has('m_bald') ? 'm_bald' : this.look.hair;
     const names = [this.look.outfit, this.look.head, hair, ...(this.look.wear ?? [])].filter((n): n is string => Boolean(n) && !without.includes(n!));
+    this.pat[4 * 4] = names.some((name) => name.startsWith('be_')) ? 1 : 0;
     for (const n of names) {
       const m = w.get(n);
       if (!m) continue;

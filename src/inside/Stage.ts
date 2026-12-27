@@ -1,7 +1,9 @@
 // Draws one place seen from close by: the room, its things and its people.
 import { Program, type GL } from './gl';
 import { DEPTH_FS, DEPTH_MAN_VS, DEPTH_ROOM_VS, MAN_FS, MAN_VS, ROOM_FS, ROOM_VS } from './shaders';
-import { add, lookAt, m4, m4mul, mul, norm, ortho, perspective, sub, type M4, type V3 } from './math';
+import { add, dot, lookAt, m4, m4mul, mul, norm, ortho, perspective, sub, type M4, type V3 } from './math';
+import { Optics, NEAR, FAR } from './Optics';
+import type { Street } from './Street';
 import type { Body } from './People';
 
 export interface Mesh { vao: WebGLVertexArrayObject; count: number; first: number; glass?: { first: number; count: number }; /** Things along a wall, drawn only when that wall is looked at from inside: first, count, which wall. */ groups?: Array<[number, number, number]>; panes?: Array<[number, number, number]>; walls?: Array<[number, number, number, number]> }
@@ -21,7 +23,7 @@ export interface Light {
   glow: number;
   sky: V3;
 }
-export interface Lens { eye: V3; at: V3; fov: number }
+export interface Lens { eye: V3; at: V3; fov: number; firstPerson?: boolean; viewer?: Body }
 
 export const ROOM_STRIDE = 36;
 export function roomMesh(gl: GL, verts: ArrayBufferView, index: Uint32Array | Uint16Array, solid = index.length): Mesh {
@@ -57,6 +59,7 @@ export class Stage {
   /** Walls and ceiling as planes, for the edges of the sunlight. */
   readonly planes = new Float32Array(20);
   view: M4 = m4();
+  private optics?: Optics;
   private readonly pRoom: Program;
   private readonly pMan: Program;
   private readonly dRoom: Program;
@@ -133,7 +136,7 @@ export class Stage {
     return m4mul(ortho(R, R, 0.1, R * 4), lookAt(add(mid, mul(d, R * 2)), mid));
   }
 
-  draw(lens: Lens, light: Light): void {
+  draw(lens: Lens, light: Light, street?: Street, enhance = true): void {
     const gl = this.gl, W = this.canvas.width, H = this.canvas.height;
     this.width = W; this.height = H;
     gl.enable(gl.DEPTH_TEST);
@@ -149,32 +152,37 @@ export class Stage {
       gl.polygonOffset(1.6, 3);
       gl.disable(gl.CULL_FACE);
       this.depth(km, true, false);
+      street?.shadow(km, lens.eye);
       gl.disable(gl.POLYGON_OFFSET_FILL);
     }
     // 2. seen from under the floor: what stands close above it
     const { min, max } = this.bounds, cx = (min[0] + max[0]) / 2, cy = (min[1] + max[1]) / 2, hx = (max[0] - min[0]) / 2 + 0.4, hy = (max[1] - min[1]) / 2 + 0.4;
-    const up = m4();
-    up[0] = 1 / hx; up[5] = 1 / hy; up[10] = 1 / 1.2; up[12] = -cx / hx; up[13] = -cy / hy; up[14] = -1 / 1.2;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.under.fb);
-    gl.viewport(0, 0, this.under.size, this.under.size);
-    gl.clearColor(1, 1, 1, 1);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    this.depth(up, false, true);
+    if (!street) {
+      const up = m4();
+      up[0] = 1 / hx; up[5] = 1 / hy; up[10] = 1 / 1.2; up[12] = -cx / hx; up[13] = -cy / hy; up[14] = -1 / 1.2;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.under.fb);
+      gl.viewport(0, 0, this.under.size, this.under.size);
+      gl.clearColor(1, 1, 1, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      this.depth(up, false, true);
+    }
     // 3. the picture
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (enhance) (this.optics ??= new Optics(gl)).begin(W, H);
+    else gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, W, H);
     gl.clearColor(light.sky[0], light.sky[1], light.sky[2], 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    this.view = m4mul(perspective(lens.fov, W / H, 0.08, 260), lookAt(lens.eye, lens.at));
+    this.view = m4mul(perspective(lens.fov, W / H, NEAR, FAR), lookAt(lens.eye, lens.at));
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.shadow.tex);
-    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.textures);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D_ARRAY, street ? null : this.textures);
     gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.screen);
     gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, this.under.tex);
-    gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.heights);
-    gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, this.pano);
+    gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D_ARRAY, street ? null : this.heights);
+    gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, street ? null : this.pano);
     gl.activeTexture(gl.TEXTURE0);
-    const common = (p: Program) => p.use().m4('uView', this.view).v3('uEye', lens.eye).v4('uKey', light.key).v3('uKeyCol', light.color).m4('uKeyMat', km)
+    const common = (p: Program) => p.use().m4('uView', this.view).v3('uEye', lens.eye).f('uFirstPerson', lens.firstPerson ? 1 : 0).v4('uKey', light.key).v3('uKeyCol', light.color).m4('uKeyMat', km)
       .v4('uKeyMap', [1 / this.shadow.size, light.soft, light.strength, light.reach]).i('uShadow', 0).v4s('uWalls[0]', this.planes).f('uExposure', light.exposure).v3('uGrade', light.grade);
+    street?.draw(common, lens, W / H);
     const r = common(this.pRoom).i('uTex', 1).i('uScreen', 2).i('uUnder', 3).v4('uUnderBox', [cx - hx, cy - hy, 0.5 / hx, 0.5 / hy]).v2('uMix', light.day, light.night)
       .i('uHeight', 4).i('uPano', 5).v4('uPanoAt', this.outside.at).f('uPanoYaw', this.outside.yaw).v3('uPanoLight', this.outside.light).v3s('uSwap[0]', this.swap);
     gl.enable(gl.CULL_FACE);
@@ -190,14 +198,22 @@ export class Stage {
       r.m4('uModel', m4()).f('uBaked', 1).f('uBase', 0).f('uGlow', light.glow).f('uAlpha', 1).v3('uWash', [1, 1, 1]).v3s('uProbe[0]', NONE);
       gl.bindVertexArray(this.room.vao);
       if (!this.room.groups) gl.drawElements(gl.TRIANGLES, this.room.count, gl.UNSIGNED_INT, 0);
-      else for (const [first, count, wall] of this.room.groups) if (this.shows(wall, lens.eye)) { r.f('uNear', wall === 5 ? 1.3 : 0); gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4); } // lampshades stay out of the way
+      else for (const [first, count, wall] of this.room.groups) if (this.shows(wall, lens.eye, lens.firstPerson)) { r.f('uNear', wall === 5 ? 1.3 : 0); gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4); } // lampshades stay out of the way
       r.f('uNear', 0);
     }
     for (const t of this.things) thing(t, false);
     gl.disable(gl.CULL_FACE);
     const m = common(this.pMan);
+    const forward = norm(sub(lens.at, lens.eye)), half = Math.tan(lens.fov / 2);
+    const cosine = Math.cos(Math.atan(half * Math.hypot(1, W / H)));
     for (const b of this.people) {
-      const s = b.skeleton, k = b.look, far = Math.hypot(b.pos[0] - lens.eye[0], b.pos[1] - lens.eye[1], b.pos[2] + 1 - lens.eye[2]) * Math.tan(lens.fov / 2) > 7.5;
+      if (b === lens.viewer) continue; // Still casts a shadow in first person.
+      const delta = sub(b.pos, lens.eye);
+      delta[2] += 1;
+      const dist = Math.hypot(...delta);
+      // Keep the full shadow pass, even for people behind the camera.
+      if (dot(forward, delta) + 1.7 < cosine * dist) continue;
+      const s = b.skeleton, k = b.look, far = dist * half > 7.5;
       b.kind[2] = b.smile;
       m.v4s('uBone[0]', s.rows).v4('uFace', [s.rest.eye, s.rest.headSize, b.blink, b.jaw]).v3('uKind', b.kind).v3s('uProbe[0]', b.probe).v3s('uPal[0]', b.pal).v4s('uPat[0]', b.pat).v3s('uPal2[0]', b.pal2)
         .v4('uGaze', [b.gaze[0], b.gaze[1], 1, b.tired]).v4('uPaint', [k.stubble ?? 0, k.brows ?? 1, k.lipstick ?? 0, k.age ?? 0]).v3('uHair', b.hair).f('uFade', b.fade);
@@ -213,18 +229,19 @@ export class Stage {
     if (this.room?.glass) {
       r.m4('uModel', m4()).f('uBaked', 1).f('uBase', 0).f('uAlpha', 1).v3('uWash', [1, 1, 1]);
       gl.bindVertexArray(this.room.vao);
-      for (const [first, count, wall] of this.room.panes ?? [[this.room.glass.first, this.room.glass.count, 0] as [number, number, number]]) if (this.shows(wall, lens.eye)) gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4);
+      for (const [first, count, wall] of this.room.panes ?? [[this.room.glass.first, this.room.glass.count, 0] as [number, number, number]]) if (this.shows(wall, lens.eye, lens.firstPerson)) gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4);
     }
     for (const t of this.things) thing(t, true);
     gl.depthMask(true);
     gl.disable(gl.BLEND);
     gl.bindVertexArray(null);
+    if (enhance) this.optics!.finish(lens.fov, Boolean(street));
   }
 
   /** Is this wall, with all that hangs on it, seen from its front? */
-  shows(wall: number, eye: V3): boolean {
+  shows(wall: number, eye: V3, firstPerson = false): boolean {
     const w = wall ? this.room?.walls?.[wall - 1] : undefined;
-    return !w || w[0] * eye[0] + w[1] * eye[1] + w[2] * eye[2] - w[3] > 0.45;
+    return !w || w[0] * eye[0] + w[1] * eye[1] + w[2] * eye[2] - w[3] > (firstPerson ? 0 : 0.45);
   }
 
   private depth(view: M4, room: boolean, low: boolean): void {

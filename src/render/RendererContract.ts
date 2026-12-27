@@ -28,6 +28,8 @@ export interface WallDragPreviewInfo {
 }
 
 export interface RendererCallbacks {
+  /** The player zoomed past the map into the town at this tile. */
+  onStreet?: (tx: number, ty: number) => void;
   /** Somebody clicked a place that can be entered. worker: the one who is to go there, if one was selected. */
   onPlaces?: (places: readonly TownPlace[], worker: number | null, screenX: number, screenY: number) => void;
   /** The player took the camera back while it was following a worker. */

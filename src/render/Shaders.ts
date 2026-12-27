@@ -342,3 +342,118 @@ void main() {
   c += (fract(sin(dot(gl_FragCoord.xy, vec2(12.99, 78.23))) * 43758.5) - 0.5) / 255.0;
   finalColor = vec4(c, 1.0);
 }`;
+
+/** Clock and fountain coordinates are in metres, shared by the map and the street view. */
+export const LANDMARKS = `
+float hand(vec2 p, float turns, float reach, float width, float aa) {
+  vec2 axis = vec2(sin(turns * 6.2831853), cos(turns * 6.2831853));
+  float d = length(p - axis * clamp(dot(p, axis), -0.10, reach));
+  return 1.0 - smoothstep(width - aa, width + aa, d);
+}
+
+vec3 clockFace(vec3 c, vec2 dial, vec3 enamel, float hour, float aa) {
+  float r = length(dial);
+  if (r > 0.88) return c;
+  float ink = max(hand(dial, hour / 12.0, 0.48, 0.046, aa), hand(dial, hour, 0.71, 0.022, aa));
+  float tick = abs(fract(atan(dial.y, dial.x) * 1.909859 + 0.5) - 0.5);
+  ink = max(ink, smoothstep(0.71, 0.75, r) * (1.0 - smoothstep(0.035, 0.09, tick)));
+  vec3 face = mix(enamel * (1.02 - r*r*0.17), vec3(0.105, 0.079, 0.055), ink);
+  face += vec3(0.62, 0.40, 0.10) * (1.0 - smoothstep(0.043, 0.07, r));
+  return mix(face, c, smoothstep(0.84, 0.88, r));
+}
+
+// Twenty nozzles on the 3.52 m ring in scripts/town/life.py.
+// The map rotates the ring by 45 degrees before projection.
+vec2 nozzle(vec2 pool, float rotation) {
+  float angle = atan(pool.y, pool.x);
+  float near = floor((angle - rotation) * 3.183099 + 0.5) * 0.3141593 + rotation;
+  return pool - 3.52 * vec2(cos(near), sin(near));
+}
+`;
+
+/** Near town buildings. p is measured in the world pixels of scripts/town/bake.py. */
+export const FACADE_FRAG = HEAD + `
+in vec2 vUV;
+out vec4 finalColor;
+uniform vec4 uColor;
+uniform sampler2D uArt, uGlass, uNoise;
+uniform vec4 uRect, uWindowUV;
+uniform vec3 uReflect, uLight; // sky colour and (magnification, night, hour)
+uniform float uTime, uWet, uLandmark;
+
+${LANDMARKS}
+
+vec3 fountain(vec3 c, vec2 p) {
+  vec2 pool = vec2(p.x, (p.y + 9.62) * 2.0) / 30.855;
+  float r = length(pool);
+  if (r >= 4.35) return c;
+  vec2 a = texture(uNoise, pool * 0.45 + uTime * vec2(0.04, -0.03)).rg;
+  vec2 b = texture(uNoise, pool * 0.26 + uTime * vec2(-0.07, 0.04)).rg;
+  vec2 wave = a + b - 1.0;
+  float d = length(nozzle(pool, 0.785398));
+  float ring = sin(d * 41.0 - uTime * 13.5 + wave.y * 2.0) * exp(-d * 4.3);
+  // The pedestal and the lip of the basin interrupt the water plane.
+  float pedestal = length(vec2(p.x, 2.0 * (p.y + clamp(-p.y, 9.62, 21.38))));
+  float bowl = length(vec2(p.x, 2.0 * (p.y + 54.78)));
+  float rim = length(vec2(p.x, 2.0 * max(0.0, p.y + 14.70)));
+  float water = smoothstep(45.8, 47.0, pedestal) * smoothstep(36.6, 37.6, bowl)
+    * (1.0 - smoothstep(133.3, 134.3, rim)) * (1.0 - smoothstep(0.51, 0.67, c.g));
+  vec3 reflected = texture(uArt, vUV + (wave + ring * 0.22) * vec2(2.8, 1.5) / uRect.zw).rgb;
+  vec3 deep = mix(c, reflected, 0.53) * vec3(0.52, 0.89, 1.02);
+  float sky = clamp(0.26 + wave.x * 0.37 + ring * 0.29, 0.08, 0.9);
+  vec3 surface = mix(deep, uReflect, sky);
+  surface += (smoothstep(0.42, 0.7, wave.y + ring * 0.33) * 0.6 + exp(-d * 12.0)) * 0.8;
+  c = mix(c, surface, water);
+  float jet = smoothstep(0.59, 0.77, c.r) * smoothstep(-0.01, 0.036, c.b - c.r);
+  float current = texture(uNoise, vec2(r * 0.73 + 1.4 * uTime, p.x * 0.008)).a;
+  return c + jet * (current - 0.4) * 1.3;
+}
+
+void main() {
+  vec4 base = texture(uArt, vUV);
+  if (base.a < 0.002) discard;
+  vec2 p = uRect.xy + vUV * uRect.zw;
+  vec3 c = base.rgb / base.a;
+  float close = smoothstep(1.35, 2.45, uLight.x), night = uLight.y;
+  // Read a few texels around the fragment for grazing light along stone
+  // joints and shade below projecting sills. Ignore transparent neighbours.
+  vec2 ds = 0.84 / uRect.zw;
+  vec4 upper = texture(uArt, vUV - ds) + texture(uArt, vUV + ds * vec2(1,-1));
+  vec4 lower = texture(uArt, vUV + ds) + texture(uArt, vUV - ds * vec2(1,-1));
+  vec4 local = upper + lower;
+  vec3 detail = c - local.rgb / max(local.a, 0.01);
+  float edge = dot(upper.rgb * lower.a - lower.rgb * upper.a, vec3(0.067, 0.15, 0.033));
+  c += clamp(detail * 0.54, -0.055, 0.055) - c * clamp(edge * 0.25, -0.04, 0.11);
+
+  // Plaster aggregate, vertical mineral stains and a darker wet surface.
+  // World-space samples keep the grain still while the camera moves.
+  vec4 grit = texture(uNoise, p * 0.012);
+  float streak = texture(uNoise, p * vec2(0.0042, 0.00048)).b;
+  float stain = smoothstep(0.48, 0.83, streak + (grit.b - 0.5) * 0.24);
+  float masonry = smoothstep(0.19, 0.55, c.g) * (1.0 - smoothstep(0.15, 0.35, abs(c.r - c.b)));
+  c *= 1.0 + (grit.a - 0.5) * 0.21 + (grit.b - 0.5) * 0.09
+    - masonry * vec3(0.11, 0.10, 0.085) * stain - 0.11 * uWet;
+  c += uWet * uReflect * 0.14 * smoothstep(0.51, 0.85, grit.r + 0.5 * edge);
+  if (uLandmark == 1.0) c = fountain(c, p);
+
+  // The night atlas also marks individual panes of glass by day.
+  float pane = uWindowUV.z > 0.0 ? texture(uGlass, uWindowUV.xy + vUV * uWindowUV.zw).r : 0.0;
+  if (pane > 0.005) {
+    float cloud = texture(uNoise, p * vec2(0.0013, 0.0021) + vec2(uTime * 0.005, 0.0)).b;
+    float bright = smoothstep(0.34, 0.67, cloud - 0.18 * (vUV.y - 0.5));
+    vec3 glass = mix(uReflect, vec3(1.0), bright * 0.45);
+    c = mix(c, glass, pane * (0.14 + 0.21 * bright) * (1.0 - night));
+    vec3 room = vec3(0.97, 0.57, 0.17) + cloud * vec3(0.15, 0.24, 0.16) + c * 0.20;
+    c = mix(c, room, pane * night);
+  }
+  vec3 far = base.rgb + vec3(1.0, 0.769, 0.416) * min(night * 1.15, 1.0) * pane;
+  c = mix(far, c * base.a, close);
+  if (uLandmark == 2.0) {
+    // Opposite slopes on the two dials at 10.26 m in scripts/town/buildings.py.
+    float dx = p.x - sign(p.x) * 28.36;
+    vec2 dial = vec2(dx / 21.82, (-(p.y + 259.99) - sign(p.x) * dx * 0.5) / 26.72);
+    vec3 enamel = p.x < 0.0 ? vec3(0.92, 0.88, 0.79) : vec3(0.68, 0.69, 0.69);
+    c = clockFace(c, dial, enamel, uLight.z, 0.026 / uLight.x);
+  }
+  finalColor = vec4(c, base.a) * uColor;
+}`;
