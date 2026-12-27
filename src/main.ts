@@ -253,6 +253,7 @@ class AoE2App {
         this.hud?.refresh();
       },
       isModalOpen: () => this.isSimBlockedByModal() || this.visits.inside,
+      onStreet: (x, y) => { void this.visits.street(x, y); },
       onPlaces: (places, worker, x, y) => this.visits.places(places, worker, x, y),
       onFollowEnd: () => this.visits.released(),
     };

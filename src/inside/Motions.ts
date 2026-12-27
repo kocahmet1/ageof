@@ -1,6 +1,6 @@
 // How people move and hold themselves. Every motion fills a pose for one moment; the caller blends from one to the next.
 import { clamp, dice, lerp, smooth, wander, type V3 } from './math';
-import { P, type Pose, type Rest } from './Skeleton';
+import { B, P, type Pose, type Rest } from './Skeleton';
 
 export interface Moment {
   rest: Rest;
@@ -8,6 +8,8 @@ export interface Moment {
   /** Seconds this person has been doing it, and a number of his own. */
   t: number;
   seed: number;
+  /** Continuous clock for breathing and blinking across changes of action. */
+  time?: number;
   /** Height of the seat; height of the table and how far its edge is. */
   seat?: number;
   table?: number;
@@ -17,6 +19,9 @@ export interface Moment {
   /** Where he is looking: left, up. */
   look?: [number, number];
   speed?: number;
+  gait?: Gait;
+  /** Angular velocity, positive when turning left. */
+  turning?: number;
   talking?: boolean;
   /** Which hand carries something while walking. */
   carry?: 'tray' | 'bag' | 'bags' | 'box' | null;
@@ -56,12 +61,16 @@ const bump = (a: number, b: number, c: number, d: number, f: number) => smooth(a
 
 /** Breath, blinking, eyes that wander: under everything else. */
 function alive(p: Pose, m: Moment): void {
-  const { t, seed } = m, b = Math.sin(t * 1.55 + seed * 6);
-  p[P.CHEST] += -0.010 * b; p[P.NECK] += 0.006 * b;
-  const w = beat(t, 3.4, seed + 11), k = w.f * 3.4 * 1.0;
-  p[P.BLINK] = Math.max(0, 1 - Math.abs(k - 0.09) / 0.08) + (dice(w.n, seed, 3) > 0.8 ? Math.max(0, 1 - Math.abs(k - 0.36) / 0.07) : 0);
+  const t = m.time ?? m.t, seed = m.seed;
+  const breath = t * (1.25 + 0.55 * dice(seed, 20)) + seed + 0.42 * wander(t * 0.27, seed);
+  const b = Math.sin(breath) + 0.18 * Math.sin(2 * breath);
+  p[P.CHEST] -= 0.013 * b; p[P.NECK] += 0.008 * b;
+  // Lids close quickly and open more slowly, sometimes in a pair.
+  const w = beat(t, 3.4, seed + 11), k = w.f * 3.4;
+  p[P.BLINK] = bump(0, 0.068, 0.085, 0.205, k) + (dice(w.n, seed, 3) > 0.8 ? bump(0.29, 0.35, 0.365, 0.48, k) : 0);
   const s = beat(t, 1.7, seed + 5), lx = m.look?.[0] ?? 0, ly = m.look?.[1] ?? 0;
-  const gx = (dice(s.n, seed, 8) - 0.5) * 0.22, gy = (dice(s.n, seed, 9) - 0.5) * 0.10;
+  const glance = (axis: number) => lerp(dice(s.n - 1, seed, axis), dice(s.n, seed, axis), smooth(0, 0.045, s.f)) - 0.5;
+  const gx = glance(8) * 0.22, gy = glance(9) * 0.10;
   // the head turns most of the way, the eyes the rest
   const hx = clamp(lx, -1.25, 1.25), hy = clamp(ly, -0.7, 0.5);
   p[P.NECK + 2] += hx * 0.32; p[P.HEAD + 2] += hx * 0.46 + wander(t * 0.35, seed + 1) * 0.05; p[P.HEAD] += -hy * 0.62 + wander(t * 0.3, seed + 2) * 0.03; p[P.HEAD + 1] += wander(t * 0.25, seed + 3) * 0.035;
@@ -84,27 +93,75 @@ function standing(p: Pose, m: Moment): void {
   const w = clamp(sw * 1.4, -1, 1) * side; // weight on one leg, then the other
   p[P.HIP + 1] = w * 0.032 * k; p[P.HIP + 2] = -0.012 * k; p[P.HIP_R + 1] = -w * 0.055; p[P.SPINE + 1] = w * 0.040; p[P.CHEST + 1] = w * 0.022; p[P.HIP_R] = 0.02;
   foot(p, 1, r.joints[21][0] + 0.02 * k, y * 1.12, r.ankle, [1, 0.12, 0], 0.16); foot(p, -1, r.joints[21][0] - 0.03 * k, -y * 1.12, r.ankle, [1, -0.12, 0], -0.20);
-  hand(p, 1, hanging(m, 1, 0.02 * sw)); hand(p, -1, hanging(m, -1, -0.02 * sw));
+  p[P.HIP_R + 2] = 0.05 * w; p[P.SPINE + 2] = -0.035 * w;
+  for (const s of [1, -1]) {
+    const h = hanging(m, s, s * 0.05 * w);
+    h.at[1] += p[P.HIP + 1] * 0.8;
+    h.curl = 0.33 + 0.08 * wander(m.t * 0.5, m.seed + s);
+    hand(p, s, h);
+  }
 }
 export const idle: Motion = (p, m) => { standing(p, m); alive(p, m); return 0; };
 
+interface Gait { phase: number; stride: number; stance: number; run: number; scale: number }
+
+/** A cycle is two steps. The root travels exactly one stride in that time.
+ * Normalise pace to leg length, then shorten ground contact as walking gives way to running. */
+export function advanceGait(m: Moment, phase: number, metres: number): Gait {
+  const scale = (m.rest.thigh + m.rest.shin) / 0.84;
+  const speed = Math.max(0, m.speed ?? 1.2) / Math.sqrt(scale * m.size);
+  const run = smooth(1.85, 2.8, speed);
+  const stance = lerp(0.615, 0.38 - 0.07 * smooth(2.8, 4.3, speed), run);
+  // Cap the distance covered on one foot so a planted leg stays within reach.
+  const free = 0.23 + (0.87 + 0.10 * dice(m.seed, 42)) * Math.sqrt(speed) + run * 0.70;
+  const stride = Math.min(free, (0.80 + 0.015 * run) / stance) * scale;
+  return { phase: (phase + metres / (stride * m.size)) % 1, stride, stance, run, scale };
+}
+
 export const walk: Motion = (p, m) => {
   p.fill(0);
-  const r = m.rest, k = scale(m), v = m.speed ?? 1.2, run = smooth(2.2, 3.4, v), leg = r.thigh + r.shin;
-  const stride = lerp(0.62, 0.95, clamp((v - 0.6) / 1.2)) * lerp(1, 1.5, run) * k, ph = ((m.t * v) / (stride * 2 * m.size) + dice(m.seed, 1)) % 1;
-  p[P.HIP + 2] = (-0.020 - 0.012 * Math.cos(ph * 2 * PI2) - 0.05 * run) * k; p[P.HIP + 1] = Math.sin(ph * PI2) * 0.018 * k;
-  p[P.HIP_R + 2] = Math.cos(ph * PI2) * 0.10; p[P.HIP_R + 1] = Math.sin(ph * PI2) * 0.045; p[P.HIP_R] = 0.03 + run * 0.12; p[P.SPINE + 2] = -Math.cos(ph * PI2) * 0.09; p[P.CHEST + 2] = -Math.cos(ph * PI2) * 0.09; p[P.SPINE] = 0.02 + run * 0.10;
+  const r = m.rest, ankle = r.joints[B.FOO_L], toe = r.joints[B.TOE_L];
+  const { phase: ph, stride, stance, run, scale: k } = m.gait ?? advanceGait(m, dice(m.seed, 1), m.t * (m.speed ?? 1.2));
+  const amount = clamp(stride / (1.2 * k)), wave = ph * PI2, shift = Math.sin(wave) * amount;
+  const twist = Math.cos(wave) * amount, turn = clamp((m.turning ?? 0) * 0.28, -1, 1);
+  // Walking vaults over the planted leg. In a run that leg compresses under load.
+  const dip = 0.011 + 0.047 * amount * amount * (0.5 + 0.5 * Math.cos(2 * wave - 0.27));
+  p[P.HIP + 2] = -lerp(dip, 0.074 - 0.037 * Math.cos(2 * (wave + 0.09 * PI2)), run) * k;
+  p[P.HIP + 1] = shift * lerp(0.025, 0.012, run) * k;
+  p[P.HIP_R] = 0.03 + 0.10 * run; p[P.HIP_R + 1] = -shift * 0.045; p[P.HIP_R + 2] = -twist * 0.105;
+  p[P.SPINE] = 0.01 + 0.06 * run; p[P.SPINE + 1] = shift * 0.065 + turn * 0.085;
+  p[P.SPINE + 2] = twist * 0.095; p[P.CHEST + 2] = twist * 0.085 + turn * 0.11;
+  p[P.NECK] = -0.025 - 0.115 * run; p[P.NECK + 1] = -shift * 0.02 - turn * 0.06;
+  p[P.HEAD + 2] = -twist * 0.055 + turn * 0.11;
   for (const s of [1, -1]) {
-    const f = (ph + (s > 0 ? 0 : 0.5)) % 1, stand = lerp(0.60, 0.40, run); // f = 0: heel strikes in front
-    const half = (stride * stand) / 1; let x: number, z = r.ankle, pitch = 0, toe = 0;
-    if (f < stand) { const u = f / stand; x = lerp(half, -half, u) * 0.98; pitch = u < 0.14 ? -0.34 * (1 - u / 0.14) : u > 0.68 ? 0.85 * smooth(0.68, 1, u) : 0; z += u > 0.68 ? smooth(0.68, 1, u) * 0.085 * k : 0; toe = u > 0.7 ? 0.6 * smooth(0.7, 1, u) : 0; }
-    else { const u = (f - stand) / (1 - stand), e = u * u * (3 - 2 * u); x = lerp(-half, half, e); z += (Math.sin(u * Math.PI) * lerp(0.075, 0.24, run) + (1 - u) * 0.085 * (1 - smooth(0, 0.7, u) * 0.6)) * k; pitch = lerp(0.85, -0.34, smooth(0, 0.85, u)) + run * 0.6 * Math.sin(u * Math.PI); }
-    foot(p, s, x + r.joints[21][0], s * r.joints[21][1] * lerp(0.80, 0.55, run), z, [1, s * 0.05, 0.05], s * 0.09, pitch, toe);
-    const swing = -Math.cos((ph + (s > 0 ? 0 : 0.5)) * PI2) * lerp(0.34, 0.60, clamp(v / 1.6));
-    const h = hanging(m, s, swing);
-    if (run > 0) { const L = r.upper + r.fore; const q: Hand = { at: [0.10 * k + swing * L * 0.62, s * (r.shoulderY + 0.02 - 0.05 * Math.max(0, swing)), r.shoulderZ - L * 0.52 + swing * L * 0.16], elbow: [-1, s * 0.5, -0.4], fingers: [0.7, -s * 0.2, 0.55], palm: [0.1, -s, 0], curl: 0.75, thumb: 0.6 }; hand(p, s, h); handTo(p, s, q, run); } else hand(p, s, h);
+    const f = (ph + (s > 0 ? 0 : 0.5)) % 1; // zero at heel strike
+    const support = f / stance, swing = clamp((f - stance) / (1 - stance));
+    const rise = (0.82 + 0.23 * run) * smooth(0.62, 1, support) * (1 - smooth(0.10, 0.67, swing));
+    const heel = -0.23 * (1 - smooth(0, 0.15, support) + smooth(0.58, 1, swing));
+    const pitch = (rise + heel) * amount;
+    // Roll around the heel on landing and the ball of the foot on push-off.
+    // Between the two, the ankle travels backwards at exactly the root speed.
+    const px = pitch < 0 ? -0.09 * k : toe[0] - ankle[0], pz = pitch < 0 ? -r.ankle : toe[2] - r.ankle;
+    const sin = Math.sin(pitch), vers = 1 - Math.cos(pitch);
+    const dx = px * vers - pz * sin, dz = px * sin + pz * vers;
+    const x = (stance * lerp(0.425, 0.40, run) - f + smooth(0, 1, swing)) * stride;
+    const lift = Math.sin(swing * Math.PI) ** (1.3 - 0.3 * run) * (1 + 0.25 * Math.cos(swing * Math.PI));
+    const z = r.ankle + dz + lift * lerp(0.048, 0.248, run) * amount * k;
+    const toeBend = Math.max(0, pitch) * (1 - smooth(0, 0.32, swing));
+    foot(p, s, x + dx, s * ankle[1] * lerp(0.72, 0.47, run), z, [1, s * 0.06, 0.05], s * 0.055, pitch, toeBend);
+
+    // Contralateral arm swing. Bend the elbow on the forward stroke and tuck it in for a run.
+    const arm = -s * Math.cos(wave - 0.11) * amount;
+    const upper = lerp(-0.14 + 0.29 * arm, -0.53 + 0.63 * arm, run);
+    const fore = lerp(0.24 + 0.42 * arm, 0.99 + 0.54 * arm, run);
+    const wristX = r.upper * Math.sin(upper) + r.fore * Math.sin(fore);
+    const wristZ = r.shoulderZ + p[P.HIP + 2] - r.upper * Math.cos(upper) - r.fore * Math.cos(fore);
+    // Keep the hand clear of the hips on the backswing, drawing inward only
+    // once it passes the torso.
+    const width = r.shoulderY + k * (0.065 + run * (0.035 - 0.142 * smooth(-0.3, 0.75, arm)));
+    hand(p, s, { at: [wristX, s * width + p[P.HIP + 1], wristZ], elbow: [-1, s * 0.30, -0.25],
+      fingers: [Math.sin(fore), -s * 0.08, -Math.cos(fore)], palm: [0.08, -s, 0], curl: 0.38 + 0.34 * run, thumb: 0.30 + 0.24 * run });
   }
-  void leg;
   if (m.carry === 'tray') carryTray(p, m); else if (m.carry === 'box') carryBox(p, m);
   else if (m.carry === 'bag' || m.carry === 'bags') for (const s of m.carry === 'bag' ? [-1] : [1, -1]) { const h = hanging(m, s, 0.05 * Math.sin(ph * PI2)); h.curl = 0.95; h.thumb = 0.8; h.fingers = [0.05, -s * 0.05, -1]; hand(p, s, h); }
   alive(p, m);
@@ -123,11 +180,16 @@ function seated(p: Pose, m: Moment, back = 0.08, feet = 0, splay = 0.12): Seat {
   p.fill(0);
   const r = m.rest, k = scale(m), seat = (m.seat ?? 0.46) / m.size, hz = seat + 0.112 * k, joint = hz - 0.04 * k;
   p[P.HIP] = -0.02 * k; p[P.HIP + 2] = hz - r.hip; p[P.HIP_R] = -back - 0.10; p[P.SPINE] = back * 0.6 + 0.10; p[P.CHEST] = 0.03; p[P.NECK] = back * 0.6 + 0.02;
-  const reach = joint - r.ankle > r.shin * 1.01 ? 1 : 0; // feet off the ground: they dangle
+  // A seated thigh can slope down a little. On a high seat shorter legs still dangle.
+  const dangle = joint - r.ankle > r.shin + 0.28 * r.thigh;
   for (const s of [1, -1]) {
     const d = dice(m.seed, 40 + s), y = s * (splay + 0.03 * d) * k;
-    if (reach) { const sw = 0.10 * Math.sin(m.t * (1.6 + d) + s) * (0.4 + 0.6 * Math.max(0, wander(m.t * 0.2, m.seed + s))); foot(p, s, r.thigh * 0.98 + sw * r.shin, y, joint - r.shin * 0.97 + Math.abs(sw) * 0.02, [1, s * 0.1, 0.5], s * 0.12, 0.25 + sw); }
-    else { const x = (0.40 + 0.07 * (d - 0.5) - feet * 0.12) * k, tap = dice(m.seed, 44) > 0.7 && s > 0 ? Math.max(0, Math.sin(m.t * 9)) * 0.12 * (wander(m.t * 0.1, m.seed) > 0.2 ? 1 : 0) : 0; foot(p, s, x, y * 1.05, r.ankle, [1, s * 0.28, 0.8], s * 0.22, -tap, 0); }
+    if (dangle) { const sw = 0.10 * Math.sin(m.t * (1.6 + d) + s) * (0.4 + 0.6 * Math.max(0, wander(m.t * 0.2, m.seed + s))); foot(p, s, r.thigh * 0.98 + sw * r.shin, y, joint - r.shin * 0.97 + Math.abs(sw) * 0.02, [1, s * 0.1, 0.5], s * 0.12, 0.25 + sw); }
+    else {
+      const x = (0.40 + 0.07 * (d - 0.5) - feet * 0.12) * k;
+      const tap = dice(m.seed, 44) > 0.7 && s > 0 ? Math.max(0, Math.sin(m.t * 9)) * 0.12 * smooth(0.1, 0.4, wander(m.t * 0.1, m.seed)) : 0;
+      foot(p, s, x, y * 1.05, r.ankle + 0.09 * k * Math.sin(tap), [1, s * 0.28, 0.8], s * 0.22, -tap);
+    }
   }
   return { k, hz };
 }

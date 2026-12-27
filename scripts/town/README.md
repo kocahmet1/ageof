@@ -18,3 +18,14 @@ Needs Linux, Python 3 with numpy, OpenCV and Pillow, and g++ (AVX2). Run from th
     python3 icons.py ../../public/assets/architecture
 
 Another civilization's town is another `town.py` with its own models.
+
+## First-person street assets
+
+Run `python3 scripts/town/street.py` from the repository root on Linux with g++, NumPy, OpenCV, Pillow
+and the DejaVu fonts installed. The exporter builds the ground painter in a temporary directory. It writes
+the road and sign textures and a compressed file under `public/assets/inside/street`.
+
+After decompression, the file contains a little-endian 32-bit JSON length, the JSON metadata, a packed
+3000 × 3000 obstacle grid (10 cm cells, most significant bit first), then 20-byte vertices. Models are local
+to their anchors. The renderer places buildings, their parts and people at runtime. Run
+`npm test -- tests/street.test.ts` to check the export and controls.

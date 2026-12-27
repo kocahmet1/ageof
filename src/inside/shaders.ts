@@ -1,7 +1,8 @@
 // Shaders of the close-up view. Rooms carry light that was worked out beforehand; sun, lamps' shadows and people are live.
 
-const LIGHT = /* glsl */ `
+export const LIGHT = /* glsl */ `
 uniform vec3 uEye;
+uniform float uFirstPerson;
 uniform vec4 uKey;            // direction to the sun (w = 0) or position of the lamp (w = 1)
 uniform vec3 uKeyCol;
 uniform mat4 uKeyMat;
@@ -16,11 +17,11 @@ float noise(vec3 x){ vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f
   return mix(mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x), mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
              mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x), mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z); }
 // what comes right before the camera dissolves, so that nobody's back fills the picture
-void clearView(vec3 p, float a, float b){ if (smoothstep(a, b, length(uEye - p)) < grain(gl_FragCoord.xy) * 0.98 + 0.01) discard; }
+void clearView(vec3 p, float a, float b){ if (uFirstPerson > 0.5) return; if (smoothstep(a, b, length(uEye - p)) < grain(gl_FragCoord.xy) * 0.98 + 0.01) discard; }
 // sunlight does not creep round the corner where a wall meets the next
 float corner(vec3 p){ float s = 1.0; if (uKey.w < 0.5) for (int i = 0; i < 5; i++) if (dot(uWalls[i].xyz, uKey.xyz) < -0.05) { float d = dot(uWalls[i].xyz, p) - uWalls[i].w; if (d > -0.004) s *= smoothstep(0.04, 0.075, d); } return s; }
 vec3 keyDir(vec3 p){ return uKey.w > 0.5 ? normalize(uKey.xyz - p) : uKey.xyz; }
-float keyFall(vec3 p){ if (uKey.w < 0.5) return 1.0; vec3 d = uKey.xyz - p; float r2 = dot(d, d); return 1.0 / (0.35 + r2) * smoothstep(1.0, 0.3, r2 / (uKeyMap.w * uKeyMap.w)); }
+float keyFall(vec3 p){ if (uKey.w < 0.5) return 1.0; vec3 d = uKey.xyz - p; float r2 = dot(d, d); return 1.0 / (0.35 + r2) * (1.0 - smoothstep(0.3, 1.0, r2 / (uKeyMap.w * uKeyMap.w))); }
 float shadowAt(vec3 p, vec3 n){
   if (uKeyMap.z < 0.01) return 1.0;
   vec4 q = uKeyMat * vec4(p + n * 0.022, 1.0); vec3 c = q.xyz / q.w * 0.5 + 0.5;
@@ -73,8 +74,8 @@ void main(){
   if (layer == 253) { t = vec4(1.0, 1.0, 1.0, 0.5); glow = 1.0; }
   if (layer == 252) { t = vec4(1.0, 1.0, 1.0, 0.5); }
   vec3 al = t.rgb * t.rgb * vTint.rgb * vTint.rgb * uWash * vSwap; float gloss = vTint.a;
-  // relief from the height kept in the texture's alpha
-  { vec3 dx = dFdx(vP), dy = dFdy(vP); float h = t.a * 0.0042; float hx = dFdx(h), hy = dFdy(h); vec3 r1 = cross(dy, n), r2 = cross(n, dx); float det = dot(dx, r1); vec3 g = sign(det) * (hx * r1 + hy * r2); float ad = abs(det); if (ad > 1e-12) n = normalize(ad * n - g * smoothstep(9.0, 2.0, length(uEye - vP)) * 0.8); }
+  // Relief from the height map, fading before the distant mip levels.
+  { vec3 dx = dFdx(vP), dy = dFdy(vP); float h = t.a * 0.0056; float hx = dFdx(h), hy = dFdy(h); vec3 r1 = cross(dy, n), r2 = cross(n, dx); float det = dot(dx, r1); vec3 g = sign(det) * (hx * r1 + hy * r2); float ad = abs(det); if (ad > 1e-12) n = normalize(ad * n - g * (1. - smoothstep(2.0, 9.0, length(uEye - vP)))); }
   vec3 amb = uBaked > 0.5 ? vDay * uMix.x + vNight * uMix.y : probe(n) * vDay.r;
   // people and chairs darken the floor beneath them
   if (uBaked > 0.5 && vN.z > 0.7) { vec2 c = (vP.xy - uUnderBox.xy) * uUnderBox.zw; float o = 0.0; float a = grain(gl_FragCoord.xy) * 6.2832; for (int i = 0; i < 8; i++) { float k = sqrt((float(i) + 0.5) / 8.0) * 0.26, q = float(i) * 2.39996 + a; float d = texture(uUnder, c + vec2(cos(q), sin(q)) * k * uUnderBox.zw).r; float hgt = d * 2.2 - vP.z; o += hgt > -0.03 ? exp(-max(hgt, 0.0) * 3.6) : 0.0; } amb *= 1.0 - 0.62 * o / 8.0; }
@@ -94,18 +95,56 @@ export const MAN_VS = /* glsl */ `#version 300 es
 precision highp float;
 layout(location=0) in vec3 aPos; layout(location=1) in vec2 aMA; layout(location=2) in vec3 aNor; layout(location=3) in vec2 aUV; layout(location=4) in uvec4 aB; layout(location=5) in vec4 aW;
 uniform mat4 uView; uniform vec4 uBone[81]; uniform vec4 uFace; // eye height, head size, blink, jaw
+uniform vec4 uPat[16];
 uniform vec3 uKind;                                              // child, woman, smile
 out vec3 vP, vN, vR; out vec2 vUV; flat out float vM; out float vAO, vJaw;
 void main(){
   vec3 p = aPos * 1e-4, n = aNor; vM = aMA.x; vAO = aMA.y / 255.0; vUV = aUV * 1e-4; vR = p; vJaw = 0.0;
-  if (vM == 3.0) { // eyelid, turning about the eye
-    vec3 c = vec3(0.0655 + 0.002 * uKind.x, sign(aUV.x) * 0.0318, 0.0) * uFace.y + vec3(0.0, 0.0, uFace.x); float a = uFace.z * 0.86, k = cos(a), s = sin(a); vec3 q = p - c; p = c + vec3(k * q.x + s * q.z, q.y, -s * q.x + k * q.z); n = vec3(k * n.x + s * n.z, n.y, -s * n.x + k * n.z); }
-  if (vM == 1.0 || vM == 15.0) { // the jaw opens, the corners of the mouth lift
-    vec3 h = (p - vec3(0.0, 0.0, uFace.x)) / uFace.y; float mz = -0.0679 + 0.012 * uKind.x + 0.002 * uKind.y;
-    float front = smoothstep(0.012, 0.055, h.x), w = smoothstep(mz + 0.0012, mz - 0.0012, h.z) * front * smoothstep(-0.135, -0.105, h.z); vJaw = front * smoothstep(0.024, 0.016, abs(h.y)) * step(0.06, h.x) * (1.0 - abs(2.0 * smoothstep(mz + 0.0012, mz - 0.0012, h.z) - 1.0));
-    p.z -= w * uFace.w * 0.013 * uFace.y; p.x -= w * uFace.w * 0.004 * uFace.y;
-    vec2 c = vec2(abs(h.y) - 0.026, h.z - mz - 0.004); float g = exp(-dot(c, c) / 0.00022) * front; p.z += g * uKind.z * 0.0040; p.y += sign(h.y) * g * uKind.z * 0.0022; }
-  vec4 q = vec4(p, 1.0); vec3 r0 = vec3(0.0), r1 = vec3(0.0); vec4 a = vec4(0.0), b = vec4(0.0), c = vec4(0.0);
+  if (vM == 1.0 || vM == 2.0 || vM == 3.0 || vM == 15.0) {
+    // Sculpt in head space so blinking, talking and the beard follow the same landmarks.
+    vec3 h = (p - vec3(0.0, 0.0, uFace.x)) / uFace.y;
+    float ch = uKind.x, fe = uKind.y, y = abs(h.y), z = h.z;
+    if (vM == 3.0) {
+      vec3 centre = vec3(0.0655 + 0.002 * ch, sign(aUV.x) * 0.0318 * uPat[1].x, 0.0);
+      float a = uFace.z * 0.86, k = cos(a), s = sin(a);
+      mat3 blink = mat3(k,0,-s, 0,1,0, s,0,k);
+      h = centre + blink * (h - centre);
+      n = blink * n;
+    }
+    float front = smoothstep(0.018, 0.055, h.x);
+    float muzzle = front * (1.0 - smoothstep(0.018, 0.048, y));
+    float eyelids = (1.0 - smoothstep(0.008, 0.023, abs(z))) * smoothstep(0.010, 0.025, y);
+    h.x -= 0.004 * front * eyelids;
+    if (vM == 2.0 || vM == 3.0) h.z *= 0.86;
+    if (vM == 1.0 || vM == 15.0) {
+      float mz = (-0.0675 + 0.006 * ch) / (1.0 + 0.17 * ch + 0.035 * fe);
+      float chin = (1.0 - smoothstep(mz - 0.037, mz - 0.007, z)) * front;
+      h.x -= chin * 0.006 + 0.22 * max(0.0, h.x - 0.084);
+      h.x += muzzle * 0.0033 * (1.0 - smoothstep(0.0, 0.018, abs(z - mz)));
+      h.z += 0.004 * chin;
+      // Soften the lower eyelid and cheek. The aperture contracts towards its centre.
+      h.z -= h.z * 0.22 * front * eyelids;
+      h.x += 0.0025 * front * exp(-pow(abs(z + 0.035) * 48.0, 2.0)) * smoothstep(0.020, 0.051, y);
+      h.y *= 1.0 + 0.066 * front * exp(-pow(abs(z + 0.064) * 31.0, 2.0));
+      // Let the corner of each lip follow the cheek. Only the lower lip travels with the jaw.
+      float edge = z - mz - 0.0035 * smoothstep(0.005, 0.026, y);
+      float lower = 1.0 - smoothstep(-0.0014, 0.0014, edge);
+      float jaw = lower * front * smoothstep(-0.148, -0.109, z);
+      h.x -= 0.004 * jaw * uFace.w;
+      h.z -= 0.012 * jaw * uFace.w;
+      float cheek = front * exp(-pow(abs(y - 0.028) * 73.0, 2.0) - pow(abs(z - mz - 0.009) * 47.0, 2.0));
+      h.y += sign(h.y) * 0.003 * cheek * uKind.z;
+      h.z += 0.005 * cheek * uKind.z;
+      vJaw = jaw;
+      if (vM == 15.0 && uPat[4].x > 0.0) {
+        // Fit the common beard mesh over fuller cheeks.
+        h.xy *= vec2(1.045, 1.085);
+        h.z -= chin * 0.003;
+      }
+    }
+    p = h * uFace.y + vec3(0.0, 0.0, uFace.x);
+  }
+  vec4 q = vec4(p, 1.0); vec4 a = vec4(0.0), b = vec4(0.0), c = vec4(0.0);
   for (int i = 0; i < 4; i++) { int k = int(aB[i]) * 3; float w = aW[i]; a += uBone[k] * w; b += uBone[k + 1] * w; c += uBone[k + 2] * w; }
   vP = vec3(dot(a, q), dot(b, q), dot(c, q)); vN = vec3(dot(a.xyz, n), dot(b.xyz, n), dot(c.xyz, n)); gl_Position = uView * vec4(vP, 1.0); }`;
 
@@ -122,13 +161,167 @@ uniform float uFade;
 vec3 probe(vec3 n){ vec3 q = n * n; return q.x * (n.x > 0.0 ? uProbe[0] : uProbe[1]) + q.y * (n.y > 0.0 ? uProbe[2] : uProbe[3]) + q.z * (n.z > 0.0 ? uProbe[4] : uProbe[5]); }
 float lineD(float a, float w){ return smoothstep(w, 0.0, abs(a)); }
 void bump(inout vec3 n, float h){ vec3 dx = dFdx(vP), dy = dFdy(vP); float hx = dFdx(h), hy = dFdy(h); vec3 r1 = cross(dy, n), r2 = cross(n, dx); float det = dot(dx, r1), ad = abs(det); if (ad > 1e-13) n = normalize(ad * n - sign(det) * (hx * r1 + hy * r2)); }
+// Soft regions in rest coordinates, independent of body motion.
+float spot(vec2 p, vec2 radius){
+  vec2 q = p / radius;
+  return exp(-dot(q, q));
+}
+float ridge(float d, float width){ return 1.0 - smoothstep(0.0, width, abs(d)); }
+
+void complexion(inout vec3 al, inout float h, inout float gloss, vec3 face, float fine){
+  float age = uPaint.w, ch = uKind.x, fe = uKind.y;
+  vec4 detail = uPat[1];
+  float front = smoothstep(0.024, 0.052, face.x);
+  float z = face.z * (1.0 + (0.17 * ch + 0.035 * fe) * (1.0 - smoothstep(-0.035, 0.004, face.z)));
+  float y = abs(face.y);
+  vec2 cheek = vec2(y, z);
+  float flush = spot(cheek - vec2(0.043, -0.032), vec2(0.023, 0.020)) * front;
+  float nose = smoothstep(0.077, 0.093, face.x) * ridge(z + 0.031, 0.036);
+  float ear = smoothstep(0.066, 0.078, y) * ridge(z, 0.054);
+  float variation = noise(face * 95.0) - 0.5;
+  al *= mix(vec3(1.0), vec3(1.12, 0.77, 0.73), (flush * (0.7 + ch * 0.2) + nose + ear) * (0.85 + variation * 0.5));
+  gloss += nose * 0.14 + front * ridge(y, 0.031) * ridge(z - 0.032, 0.035) * 0.06;
+  al *= 1.0 - 0.22 * ridge(z + 0.048, 0.009) * ridge(y, 0.020) * front;
+  float marks = smoothstep(0.73, 0.92, noise(face * 355.0));
+  al *= 1.0 - marks * fine * (0.045 + 0.085 * age + 0.04 * flush);
+
+  // The warm, thin skin of the eye socket, lid crease, lashes and arched brows.
+  vec2 eye = cheek - vec2(0.0318 * detail.x, 0.0);
+  float u = eye.x / (0.01475 * (1.0 + 0.06 * ch));
+  float up = (0.0039 + 0.0009 * fe + 0.0014 * ch) * detail.y * (1.0 - 0.20 * detail.w)
+           * max(0.0, 1.0 - pow(abs(u + 0.12), 2.3)) + 0.001 * u;
+  float span = (1.0 - smoothstep(0.78, 1.22, abs(u))) * front;
+  float orbit = spot(eye, vec2(0.022, 0.014)) * front;
+  float lid = ridge(eye.y - up - 0.0005, 0.0021) * span;
+  float fold = ridge(eye.y - up - 0.0042, 0.002) * span;
+  float pouch = ridge(eye.y + 0.013 - 0.003 * u * u, 0.003) * span;
+  al *= mix(vec3(1.0), vec3(0.71, 0.58, 0.52), orbit * (0.9 + 0.35 * uGaze.w));
+  al *= 1.0 - 0.22 * fold - (0.12 + 0.26 * age) * pouch;
+  al = mix(al, vec3(0.021, 0.011, 0.008), lid * (0.66 + 0.30 * fe));
+  float arc = (y - 0.010) / 0.040;
+  float by = 0.016 + 0.003 * (fe + ch) + 0.005 * sin(arc * 3.6) - 0.0018 * arc;
+  float thickness = mix(0.0059, 0.0016, smoothstep(0.24, 1.0, arc)) * uPaint.y;
+  float strands = noise(vec3(face.y * 1200.0 - z * 1050.0 * sign(face.y), z * 210.0, 1.0));
+  float brow = ridge(z - by + (strands - 0.5) * 0.002, thickness)
+             * smoothstep(-0.02, 0.10, arc) * (1.0 - smoothstep(0.94, 1.04, arc)) * front;
+  vec3 darkHair = uHair * uHair * (1.0 - 0.73 * age);
+  al = mix(al, darkHair, brow * (0.85 + 0.3 * (strands - 0.5) * fine));
+  h += brow * 0.00030 - fold * 0.00023;
+
+  // Soft furrows and smile lines, most pronounced on older faces.
+  float forehead = ridge(z - 0.047, 0.021) * ridge(y, 0.057) * front;
+  float wrinkles = ridge(sin(z * 340.0 + 0.55 * sin(face.y * 110.0) + variation), 0.58) * forehead;
+  float crease = ridge(y - 0.020 + (z + 0.04) * 0.46, 0.0031) * ridge(z + 0.057, 0.024) * front;
+  float furrows = age * wrinkles + (0.15 + age + 0.5 * uKind.z) * crease;
+  al *= 1.0 - 0.17 * furrows;
+  h -= 0.0009 * furrows;
+
+  // Cupid's bow, darker upper lip and moist line just below the mouth.
+  float mz = -0.0675 + 0.006 * ch;
+  float x = y / (0.026 - 0.0015 * fe);
+  float line = z - mz - 0.0035 * smoothstep(0.005, 0.026, y);
+  float fullness = (0.63 + 0.37 * detail.z) * (1.0 + 0.14 * fe - 0.14 * age);
+  float top = (0.0083 - 0.002 * ridge(x, 0.26)) * fullness;
+  float bottom = 0.0095 * fullness;
+  float width = 1.0 - smoothstep(0.88, 1.09, x);
+  float lips = smoothstep(-0.0015, 0.0018, max(0.0, 1.0 - x*x) * (line > 0.0 ? top : bottom) - abs(line)) * front * width;
+  float seam = ridge(line - 0.0004, 0.0022 + uFace.w * 0.0016) * front * width;
+  vec3 lip = mix(al * vec3(0.94, 0.62, 0.68), uPal2[0], uPaint.z);
+  al = mix(al, lip * mix(1.1, 0.66, smoothstep(-0.001, 0.002, line)), lips);
+  float opening = 4.0 * vJaw * (1.0 - vJaw) * width * smoothstep(0.12, 0.58, uFace.w) * ridge(line, 0.006);
+  al = mix(al, vec3(0.050, 0.018, 0.014), max(0.74 * seam, opening));
+  gloss = mix(gloss, 0.56, lips * ridge(line + 0.0045, 0.005));
+  h += (sin(face.y * 4300.0) * 0.00006 * fine + 0.0005) * lips;
+
+  // The same roots show through full beards, wherever the cheek is fuller than the hair mesh.
+  float lower = smoothstep(0.0, 0.018, -0.046 - z + 0.029 * smoothstep(0.026, 0.065, y));
+  lower *= smoothstep(-0.139, -0.106, z) * smoothstep(-0.018, 0.015, face.x);
+  lower *= smoothstep(0.009, 0.034, y + max(0.0, -z - 0.068) * 2.0);
+  float moustache = ridge(z + 0.055 + y * 0.12, 0.011) * front * ridge(y, 0.042);
+  float beard = max(lower, moustache) * (1.0 - lips);
+  float stubble = noise(face * vec3(710.0, 1050.0, 650.0));
+  float density = beard * uPaint.x * (0.47 + 0.29 * (stubble - 0.5) * fine);
+  al = mix(al, al * vec3(0.30, 0.39, 0.43) + darkHair * 0.37, density);
+  al = mix(al, darkHair, beard * 0.85 * uPat[4].x);
+}
+
+vec3 eyeColor(vec3 e){
+  float side = sign(vUV.x);
+  vec3 center = vec3(0.0655 + 0.002 * uKind.x, side * 0.0318 * uPat[1].x, 0.0);
+  vec3 axis = normalize(e - center);
+  vec3 gaze = vec3(cos(uGaze.y) * cos(uGaze.x), cos(uGaze.y) * sin(uGaze.x), sin(uGaze.y));
+  float angle = acos(clamp(dot(axis, gaze), -1.0, 1.0));
+  float radius = angle / (0.608 + 0.03 * uKind.x);
+  float azimuth = atan(axis.z - gaze.z, axis.y - gaze.y);
+  float fibre = noise(vec3(cos(azimuth) * 26.0, sin(azimuth) * 26.0, radius * 2.0));
+  vec3 iris = uPal[2] * (0.6 + fibre + 0.53 * smoothstep(0.33, 0.55, radius));
+  iris *= 1.0 - 0.78 * smoothstep(0.79, 0.99, radius);
+  iris = mix(vec3(0.002), iris, smoothstep(0.39, 0.46, radius));
+  vec3 sclera = mix(vec3(0.43, 0.37, 0.34), vec3(0.45, 0.23, 0.19), smoothstep(0.59, 1.0, abs(axis.y)));
+  vec3 eye = mix(iris, sclera, smoothstep(0.96, 1.06, radius));
+  // The upper lid casts a soft occlusion down onto the iris.
+  return eye * mix(1.0, 0.34, smoothstep(-0.18, 0.38, axis.z));
+}
+
+void hair(inout vec3 al, inout float h, inout float gloss, float fine, bool beard){
+  float top = smoothstep(0.025, 0.10, vR.z - uFace.x);
+  vec2 uv = vUV;
+  if (beard) uv.x = vR.y + sign(vR.y) * vR.z * 0.33;
+  uv.x += 0.011 * noise(vec3(uv * vec2(45.0, 24.0), 1.0));
+  float lock = noise(vec3(uv * vec2(143.0, 20.0), 8.0));
+  float strand = noise(vec3(uv * vec2(1020.0, 60.0), 9.0));
+  float crown = vR.x * 0.55 + vR.y * 0.80 + 0.009 * noise(vR * 30.0);
+  lock = mix(lock, noise(vec3(crown * 124.0, vR.x * 24.0, 8.0)), top);
+  strand = mix(strand, noise(vec3(crown * 945.0, vR.x * 67.0, 1.0)), top);
+  float grey = uPat[4].w * mix(0.50, smoothstep(0.26, 0.74, strand), fine);
+  al = mix(uHair * uHair, vec3(0.51, 0.49, 0.46), grey);
+  al *= (0.64 + 0.68 * lock + 0.85 * (strand - 0.5) * fine) * (beard ? 0.8 : 1.0);
+  gloss = 0.30 + 0.20 * lock;
+  h += 0.00038 * lock + 0.00044 * strand * fine;
+}
+
+// The main folds are in the mesh. Add smaller compression folds and stitched seams
+// in the garment's rest space so they follow the elbows, waist and knees.
+void tailoring(int m, inout vec3 al, inout float h, float px){
+  if (m != 5 && m != 6 && m != 7 && m != 12) return;
+  vec4 body = uPat[2];
+  float y = abs(vR.y), z = vR.z;
+  bool leg = m == 7, sleeve = !leg && vUV.x > 0.95;
+  float along = sleeve ? vUV.y : z;
+  float bunch, seam = 0.0, thread = 0.0;
+  if (leg) {
+    bunch = ridge(z - body.y, 0.145) + 0.85 * ridge(z - 0.13, 0.107);
+    float side = vR.x + 0.008;
+    seam = ridge(side, 0.0055) * smoothstep(0.117, 0.144, y);
+    thread = ridge(abs(side) - 0.003, 0.0013) * seam;
+  } else if (sleeve) {
+    float end = body.z + body.w;
+    bunch = ridge(along - body.z, 0.137) + 0.85 * ridge(along - end + 0.066, 0.080);
+    seam = ridge(along - end + 0.054, 0.005);
+    thread = ridge(along - end + 0.047, 0.0013);
+  } else {
+    bunch = ridge(z - body.x - 0.114, 0.17) * (0.26 + 0.57 * smoothstep(0.02, 0.14, y));
+    seam = ridge(vR.x, 0.006) * smoothstep(0.109, 0.136, y);
+  }
+  float ripple = noise(vR * vec3(19.0, 12.0, 11.0));
+  float folds = noise(vec3(vUV.x * 11.0, along * 39.0 + 2.4 * ripple, vR.y * 9.0));
+  float crease = ridge(folds - 0.51, 0.21) * bunch;
+  float detail = 1.0 - smoothstep(0.003, 0.010, px);
+  float stitch = thread * detail * smoothstep(0.12, 0.38, fract((sleeve ? vUV.x : z) * 206.0));
+  al *= (0.91 + 0.16 * ripple) * (1.0 - 0.29 * crease - 0.23 * seam) + 0.52 * stitch;
+  h += (0.0014 * (seam + stitch) - 0.0027 * crease) * (0.48 + 0.52 * detail);
+}
+
 // cloth: colour and relief of one pattern
 vec3 cloth(int m, inout float h, inout float gloss){
   vec3 c = uPal[m], d = uPal2[m]; vec4 k = uPat[m]; k.w = abs(k.w); vec2 u = vUV; int t = int(k.x + 0.5); float s = k.y, far = smoothstep(1.2, 5.0, length(uEye - vP)); gloss = k.z; vec3 r = vR;
-  vec2 fw = fwidth(u); float px = max(fw.x, fw.y); float weave = noise(vec3(u * 900.0, 1.0)); h += weave * 0.00022 * (1.0 - far);
-  c *= 0.94 + 0.10 * noise(r * 14.0) + 0.05 * (weave - 0.5) * (1.0 - far);
-  if (t == 1) { float a = u.x * 210.0 * s, b = u.y * 170.0 * s; float v = abs(fract(a) - 0.5); float kn = 0.5 + 0.5 * cos(6.2832 * (b + v * 1.1)); float g = smoothstep(0.0, 0.28, v) ; h += (kn * 0.5 + g * 0.6) * 0.0011 * (1.0 - far); c *= mix(0.72 + 0.34 * kn * g, 0.93, far); }
-  else if (t == 2) { float tw = 0.5 + 0.5 * sin((u.x + u.y) * 2600.0); c *= mix(0.86 + 0.22 * tw * noise(vec3(u * 420.0, 3.0)), 0.97, far); float wear = smoothstep(0.35, 0.8, noise(r * vec3(9.0, 11.0, 5.0))) * smoothstep(0.02, 0.09, r.x); c = mix(c, c * 1.5 + 0.03, wear * 0.45); h += tw * 0.0002 * (1.0 - far); }
+  vec2 fw = fwidth(u); float px = max(fw.x, fw.y); float weave = noise(vec3(u * 900.0, 1.0));
+  // Collapse yarn to its mean once the weave is smaller than a screen pixel.
+  float thread = 1.0 - smoothstep(0.0007, 0.0025, px);
+  h += weave * 0.00023 * thread;
+  c *= 0.94 + 0.10 * noise(r * 14.0) + 0.09 * (weave - 0.5) * thread;
+  if (t == 1) { float a = u.x * 210.0 * s, b = u.y * 170.0 * s; float v = abs(fract(a) - 0.5); float kn = 0.5 + 0.5 * cos(6.2832 * (b + v * 1.1)); float g = smoothstep(0.0, 0.28, v); far = max(far, smoothstep(0.22, 0.69, px * 210.0 * s)); h += (kn * 0.5 + g * 0.6) * 0.0011 * (1.0 - far); c *= mix(0.72 + 0.34 * kn * g, 0.93, far); }
+  else if (t == 2) { far = max(far, smoothstep(0.001, 0.0025, px)); float tw = 0.5 + 0.5 * sin((u.x + u.y) * 2600.0); c *= mix(0.86 + 0.22 * tw * noise(vec3(u * 420.0, 3.0)), 0.97, far); float wear = smoothstep(0.35, 0.8, noise(r * vec3(9.0, 11.0, 5.0))) * smoothstep(0.02, 0.09, r.x); c = mix(c, c * 1.5 + 0.03, wear * 0.45); h += tw * 0.0002 * (1.0 - far); }
   else if (t == 3) { float a = fract(u.x * 60.0 * s), q = px * 60.0 * s; float w = mix(0.26, smoothstep(0.30 - q * 0.5, 0.36 + q * 0.5, a) * smoothstep(0.62 + q * 0.5, 0.56 - q * 0.5, a), smoothstep(0.6, 0.25, q)); c = mix(c, d, w * k.w); }
   else if (t == 4) { vec2 a = fract(u * 14.0 * s), b = fract(u * 14.0 * s + 0.22); vec2 w = smoothstep(vec2(0.0), vec2(0.02), a) * smoothstep(vec2(0.42), vec2(0.40), a); vec2 l = smoothstep(vec2(0.05), vec2(0.02), abs(b - 0.5)); c = mix(c, d, (w.x * 0.5 + w.y * 0.5) * k.w); c = mix(c, vec3(0.8, 0.78, 0.7), (l.x + l.y) * 0.22); }
   else if (t == 5) { float fine = smoothstep(0.55, 0.2, px * 22.0 * s); vec3 c0 = c; vec2 g = u * 22.0 * s; g.y += r.x * 6.0; vec2 i = floor(g), f = fract(g) - 0.5; float z = hash(vec3(i, 7.0)); f += (vec2(z, hash(vec3(i, 9.0))) - 0.5) * 0.35; float an = atan(f.y, f.x), R = length(f); float pet = smoothstep(0.03, 0.0, R - 0.26 - 0.09 * cos(an * 5.0 + z * 9.0)); vec3 col = mix(d, d.gbr, step(0.6, z)); c = mix(c, col, pet * k.w); c = mix(c, vec3(0.9, 0.75, 0.2), smoothstep(0.09, 0.06, R) * k.w); float le = smoothstep(0.03, 0.0, length((f - vec2(0.30, 0.28)) * vec2(1.0, 2.2)) - 0.12); c = mix(c, vec3(0.16, 0.32, 0.14), le * k.w * 0.8); c = mix(mix(c0, mix(d, d.gbr, 0.4), 0.34 * k.w), c, fine); }
@@ -140,45 +333,38 @@ vec3 cloth(int m, inout float h, inout float gloss){
   else if (t == 10) { float z = r.z; float b = smoothstep(0.012, 0.008, abs(abs(r.y) - 0.118)) ; c = mix(c, d, max(b, smoothstep(0.045, 0.040, abs(z - s)))); }
   else if (t == 11) { h += noise(r * 300.0) * 0.0003; c *= 0.85 + 0.25 * noise(r * 60.0); }
   else if (t == 12) { float b = step(0.5, fract(r.z * 11.0 * s)); c = mix(c, d, b * k.w); }
+  tailoring(m, c, h, px);
   return c;
 }
 void main(){
   clearView(vP, 0.45, 1.0);
   int m = int(vM + 0.5); vec3 n = normalize(vN), v = normalize(uEye - vP); if (dot(n, v) < -0.35) n = -n; vec3 al; float gloss = 0.1, h = 0.0, sss = 0.0, ao = vAO, spk = 0.0;
   vec3 e = (vR - vec3(0.0, 0.0, uFace.x)) / uFace.y;
+  float fine = 1.0 - smoothstep(0.0009, 0.0036, length(fwidth(vR)));
   if (m <= 1 || m == 3) {
-    al = uPal[0]; sss = 1.0; gloss = 0.36; float d = length(uEye - vP), fine = smoothstep(4.0, 1.0, d);
-    al *= 0.95 + 0.09 * noise(vR * 38.0); al *= mix(vec3(1.0), vec3(1.05, 0.95, 0.92), noise(vR * 120.0) * 0.7 * fine); h += noise(vR * 950.0) * 0.00010 * fine;
-    if (m == 1 || m == 3) {
-      float ay = abs(e.y), ch = uKind.x, fe = uKind.y; float lo = smoothstep(0.004, -0.035, e.z); vec3 q = vec3(e.x, ay, e.z * (1.0 + (0.17 * ch + 0.035 * fe) * lo)); // features as on a grown man
-      float front = smoothstep(0.03, 0.055, e.x);
-      float red = exp(-dot((q - vec3(0.055, 0.041, -0.030)) * vec3(18.0, 32.0, 32.0), (q - vec3(0.055, 0.041, -0.030)) * vec3(18.0, 32.0, 32.0))) * 0.8 + exp(-dot((q - vec3(0.100, 0.0, -0.034)) * 45.0, (q - vec3(0.100, 0.0, -0.034)) * 45.0)) + smoothstep(0.070, 0.082, ay) * 0.7; al *= mix(vec3(1.0), vec3(1.10, 0.86, 0.83), red * (0.55 + 0.35 * ch));
-      // eyes: a little darker round them, a line where the lashes are
-      vec2 ey = q.yz - vec2(0.0318, 0.0); float ue = ey.x / 0.01475; float up = (0.0039 + 0.0009 * fe + 0.0014 * ch) * (1.0 - 0.2 * uPaint.w) * max(0.0, 1.0 - pow(abs(ue + 0.12), 2.3)) + 0.001 * ue, lw = -(0.0040 + 0.0008 * ch) * max(0.0, 1.0 - pow(abs(ue - 0.10), 2.2)) + 0.001 * ue; float near = smoothstep(0.020, 0.013, length(ey)) * step(0.055, e.x);
-      al *= 1.0 - 0.20 * exp(-dot(ey * vec2(48.0, 75.0), ey * vec2(48.0, 75.0))) * front * (0.6 + 0.6 * uGaze.w);
-      if (m == 1) { float la = smoothstep(0.0017, 0.0002, abs(ey.y - up - 0.0006)) * smoothstep(1.35, 1.0, abs(ue)) * near; al = mix(al, vec3(0.03, 0.022, 0.02), la * (0.62 + 0.36 * fe)); float lb = smoothstep(0.0011, 0.0001, abs(ey.y - lw + 0.0002)) * smoothstep(1.2, 0.9, abs(ue)) * near; al = mix(al, vec3(0.20, 0.10, 0.08), lb * 0.5); }
-      else { float ed = smoothstep(0.30, 0.42, atan(e.z, e.x - 0.0655)); al *= 0.93; (void)0; }
-      // brows, drawn hair by hair
-      float by = clamp((ay - 0.011) / 0.037, 0.0, 1.0), bz = 0.0186 + 0.0025 * (fe + ch) + 0.0022 * smoothstep(0.0, 0.55, by) + 0.0022 * (1.0 - by) - 0.0085 * smoothstep(0.55, 1.0, by); float bt = mix(0.0062, 0.0020, smoothstep(0.25, 1.0, by)) * uPaint.y; float st = noise(vec3(e.y * 850.0 + q.z * 520.0 * sign(e.y), q.z * 260.0 - ay * 260.0, 2.0));
-      float bw = smoothstep(bt, bt * 0.35, abs(q.z - bz) + (st - 0.5) * 0.0022) * smoothstep(-0.03, 0.10, (ay - 0.011) / 0.037) * smoothstep(1.12, 0.96, (ay - 0.011) / 0.037) * step(0.035, e.x); al = mix(al, uHair * uHair * 0.9 + 0.004, bw * (0.55 + 0.42 * st) * min(1.0, uPaint.y * 1.1));
-      // lips
-      float mz = -0.0675, ly = q.y / 0.0262; float corner = 0.0040 * ly * ly; float topL = 0.0078 * pow(max(0.0, 1.0 - ly * ly), 0.7) - 0.0016 * exp(-q.y * q.y / 0.000012), bot = -0.0108 * pow(max(0.0, 1.0 - pow(q.y / 0.0235, 2.0)), 0.6); float z = q.z - mz - corner; float lp = smoothstep(-0.0011, 0.0007, topL - z) * smoothstep(-0.0011, 0.0007, z - bot) * step(0.055, e.x) * smoothstep(1.02, 0.92, ly);
-      vec3 lipc = mix(al * vec3(1.02, 0.66, 0.62), uPal2[0], uPaint.z); al = mix(al, lipc, lp * (0.62 + 0.3 * uPaint.z)); gloss = mix(gloss, 0.55, lp); h += sin(e.y * 5200.0) * 0.00006 * lp * fine; al *= 1.0 - 0.75 * smoothstep(0.0014, 0.0002, abs(z)) * smoothstep(1.02, 0.85, ly) * step(0.055, e.x);
-      al = mix(al, vec3(0.05, 0.012, 0.012), smoothstep(0.15, 0.6, vJaw) * smoothstep(0.05, 0.3, uFace.w));
-      // stubble
-      float jaw = smoothstep(-0.030, -0.050, q.z + 0.35 * max(0.0, 0.055 - e.x) * 0.0) * smoothstep(-0.150, -0.105, q.z) * smoothstep(-0.018, 0.012, e.x); jaw = max(jaw * smoothstep(0.012, 0.030, ay + max(0.0, -q.z - 0.050) * 1.4), smoothstep(-0.048, -0.053, q.z) * smoothstep(-0.066, -0.060, q.z) * smoothstep(0.036, 0.028, ay) * front); jaw = max(jaw, smoothstep(0.02, -0.03, q.z) * smoothstep(0.062, 0.068, ay) * smoothstep(-0.004, 0.006, e.x) * smoothstep(0.030, 0.018, e.x)); jaw *= 1.0 - lp;
-      float dots = noise(vR * 1500.0); al = mix(al, al * vec3(0.42, 0.46, 0.52) + uHair * 0.02, jaw * uPaint.x * (0.55 + 0.6 * dots * fine + 0.2 * (1.0 - fine)));
-      // scalp under thin hair
-    }
+    sss = 1.0;
+    gloss = 0.54;
+    al = uPal[0] * (0.92 + 0.14 * noise(vR * 33.0));
+    al *= mix(vec3(1.0), vec3(1.06, 0.89, 0.85), noise(vR * 128.0) * fine);
+    h += noise(vR * 870.0) * 0.000085 * fine;
+    if (m == 1 || m == 3) complexion(al, h, gloss, e, fine);
   } else if (m == 2) {
-    float sd = vUV.x > 0.0 ? 1.0 : -1.0; vec3 c = vec3(0.0655 + 0.002 * uKind.x, sd * 0.0318, 0.0); vec3 q = normalize(e - c); vec3 g = vec3(cos(uGaze.y) * cos(uGaze.x), cos(uGaze.y) * sin(uGaze.x), sin(uGaze.y)); float a = acos(clamp(dot(q, g), -1.0, 1.0)); float ir = 0.555 + 0.04 * uKind.x;
-    float an = atan(q.z - g.z, q.y - g.y); vec3 iris = uPal[2] * (0.55 + 0.7 * noise(vec3(cos(an) * 9.0, sin(an) * 9.0, a * 12.0)) + 0.5 * smoothstep(0.20, 0.36, a)); al = vec3(0.70, 0.67, 0.64) * (1.0 - 0.18 * smoothstep(0.5, 1.2, a)); al = mix(al, vec3(0.62, 0.40, 0.36), smoothstep(0.9, 1.3, a) * 0.4); al = mix(iris * (1.0 - 0.75 * smoothstep(ir - 0.10, ir, a)), al, smoothstep(ir - 0.03, ir + 0.03, a)); al = mix(vec3(0.006), al, smoothstep(0.20, 0.235, a)); gloss = 1.0; ao *= 0.72 + 0.28 * smoothstep(0.0055, -0.004, e.z); spk = 1.0; h = 0.0;
+    al = eyeColor(e);
+    gloss = 1.0;
+    spk = 1.0;
   } else if (m == 4 || m == 15) {
-    float st = noise(vec3(vUV * vec2(700.0, 60.0), 1.0)) * 0.6 + noise(vec3(vR.xy * 900.0, vR.z * 120.0)) * 0.4; al = uHair * uHair * (0.55 + 0.9 * st); if (m == 15) al *= 0.9; if (uPat[4].w > 0.0) al = mix(al, vec3(0.55), uPat[4].w * smoothstep(0.35, 0.75, noise(vR * 420.0) * 0.5 + st * 0.5)); gloss = 0.42; h += st * 0.0006; ao = mix(ao, ao * ao, 0.35);
+    hair(al, h, gloss, fine, m == 15);
   } else {
     al = cloth(m, h, gloss);
     // buttons and the edge of a shirt front
     if ((m == 5 && uPat[5].w < 0.0) || (m == 6 && uPat[6].w < 0.0)) { if (vR.x > 0.0) { float y = vR.y; al *= 1.0 - 0.35 * smoothstep(0.0022, 0.0008, abs(abs(y - 0.0) - 0.0155)); float z = fract(vR.z / 0.086) - 0.5; float b = length(vec2(y, z * 0.086)); al = mix(al, uPal2[m] * 1.0, smoothstep(0.0060, 0.0050, b)); h += smoothstep(0.0065, 0.0045, b) * 0.0010; } }
+  }
+  if (m == 1) {
+    // At the edges of tightly folded surfaces the material covers small
+    // cavities. Prevent those vertices reading as holes in the eyes and mouth.
+    float face = smoothstep(0.045, 0.067, e.x);
+    ao = mix(ao, max(ao, 0.58), face);
+    n = normalize(mix(n, v, face * 0.28 * (1.0 - smoothstep(0.0, 0.4, dot(v,n)))));
   }
   if (h != 0.0) { vec3 g = n; bump(g, h); n = normalize(mix(n, g, smoothstep(5.5, 2.5, length(uEye - vP)))); }
   vec3 amb = probe(n); vec3 L = keyDir(vP); float nl = dot(n, L); float fall = keyFall(vP), sh = nl > -0.25 ? shadowAt(vP, normalize(vN)) : 0.0;
@@ -187,9 +373,16 @@ void main(){
   vec3 c = al * (amb * aoc + dif * mix(1.0, ao, 0.35));
   float rough = mix(0.9, 0.18, gloss), a2 = rough * rough * rough * rough; vec3 hv = normalize(L + v); float nh = max(dot(n, hv), 0.0); float D = a2 / (3.14159 * pow(nh * nh * (a2 - 1.0) + 1.0, 2.0)); float F = 0.04 + 0.96 * pow(1.0 - max(dot(hv, v), 0.0), 5.0); c += min(D, 16.0) * F * 0.25 * dif * ao;
   float fr = pow(1.0 - max(dot(n, v), 0.0), 4.0); vec3 rr = reflect(-v, n); c += probe(rr) * (0.03 + 0.24 * fr) * (0.25 + 0.75 * gloss) * ao; if (m > 4) c += al * probe(-v) * fr * 0.30 * ao; // soft edge of cloth
-  if (spk > 0.0) { vec3 up = normalize(vec3(0.0, 0.0, 1.0) + v * 0.9); c += uProbe[4] * smoothstep(0.965, 0.985, dot(rr, up)) * 1.2; }
+  if (spk > 0.0) {
+    // A broad reflection of the sky and a small catchlight from the window.
+    float reflection = smoothstep(0.4, 0.95, rr.z);
+    vec3 glint = normalize(vec3(0.0, 0.0, 0.17) + v + L * 0.30);
+    float aperture = dot(rr, glint);
+    c += uProbe[4] * (0.12 * reflection + 0.24 * smoothstep(0.935, 0.986, aperture)
+          + 2.5 * smoothstep(0.978, 0.996, aperture));
+  }
   oC = vec4(finish(c), uFade);
-}`.replace('(void)0;', '');
+}`;
 
 /** Depth only, for the shadow of the key light. */
 export const DEPTH_ROOM_VS = /* glsl */ `#version 300 es

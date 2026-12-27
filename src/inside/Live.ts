@@ -1,6 +1,6 @@
 // The place while somebody is looking: people walk in, sit down, are served, talk, play, get up and leave.
 import { Body, type Wardrobe } from './People';
-import { MOTIONS, type Moment, type MotionName } from './Motions';
+import { advanceGait, MOTIONS, type Moment, type MotionName } from './Motions';
 import { B, P } from './Skeleton';
 import { add, clamp, cross, dice, fromM3, lerp, norm, place as put, smooth, sub, turn, type M3, type M4, type V3 } from './math';
 import type { Place, Props, Seat, Stand, Table } from './Place';
@@ -12,7 +12,7 @@ import { Basket, Football, type Game } from './Games';
 
 const POSE = 80;
 type XY = [number, number];
-interface Slide { x0: number; y0: number; a0: number; x1: number; y1: number; a1: number; t: number; T: number; done?: () => void }
+interface Slide { x0: number; y0: number; a0: number; x1: number; y1: number; a1: number; t: number; T: number; chair?: 'sit' | 'rise'; done?: () => void }
 
 export class Actor {
   readonly body: Body;
@@ -21,6 +21,10 @@ export class Actor {
   private readonly to = new Float32Array(POSE);
   private blend = 1;
   private blendT = 0.45;
+  private posed = false;
+  private phase: number;
+  private gaitSpeed = 0;
+  private turning = 0;
   motion: MotionName = 'idle';
   /** Seconds in this motion; what the motion reports (a glass in the hand...). */
   mt = 0;
@@ -34,6 +38,8 @@ export class Actor {
   arrive: (() => void) | null = null;
   slide: Slide | null = null;
   pace = 1.15;
+  /** Actual speed in metres per second when directly steering this actor. */
+  manualSpeed = 0;
   leaving = false;
   gone = false;
   /** Glass before him: none, full, empty. */
@@ -57,6 +63,7 @@ export class Actor {
 
   constructor(readonly who: Person, wardrobe: Wardrobe, bareheaded: boolean) {
     this.body = new Body(wardrobe, who.look);
+    this.phase = dice(who.seed, 1);
     this.body.wear(wardrobe, bareheaded ? ['cap_helmet', 'cap_ball'] : []);
     this.pace = (who.age < 13 ? 1.55 : who.age > 60 ? 0.88 : 1.16) * (0.94 + dice(who.seed, 6) * 0.14);
   }
@@ -89,17 +96,37 @@ export class Actor {
   act(t: number, dt: number): void {
     this.aim(t, dt);
     this.mt += dt;
-    let motion = this.motion, extra = this.extra;
-    if (this.gesture) { if (t > this.gesture.until) this.gesture = null; }
-    void motion;
-    const m: Moment = { rest: this.body.skeleton.rest, size: this.body.look.size, t: this.mt, seed: this.who.seed, look: [this.look[0], this.look[1]], talking: t < this.talkUntil, carry: this.carry, ...extra };
-    motion = this.motion;
-    this.ret = MOTIONS[motion](this.to as Float32Array, m);
+    if (this.gesture && t > this.gesture.until) this.gesture = null;
+    const m: Moment = { rest: this.body.skeleton.rest, size: this.body.look.size, t: this.mt, time: t, seed: this.who.seed, look: [this.look[0], this.look[1]], talking: t < this.talkUntil, carry: this.carry, ...this.extra };
+    if (this.motion === 'walk' || this.motion === 'dribble') {
+      // Accumulate distance, never elapsed time × current speed. Changing pace or
+      // yielding to a passerby must not skip to a different point in the stride.
+      const distance = this.posed ? Math.hypot(this.x - this.body.pos[0], this.y - this.body.pos[1]) : 0;
+      const spin = this.posed && dt > 0 ? turn(this.body.yaw, this.yaw) / dt : 0;
+      const k = 1 - Math.exp(-dt * 10), speed = m.speed ?? this.pace;
+      this.gaitSpeed = this.gaitSpeed ? lerp(this.gaitSpeed, speed, k) : speed;
+      this.turning = lerp(this.turning, clamp(spin, -5, 5), k);
+      m.gait = advanceGait({ ...m, speed: this.gaitSpeed }, this.phase, distance);
+      this.phase = m.gait.phase; m.turning = this.turning;
+      if (!m.carry && (this.doing?.bags || this.held === 'poset')) m.carry = 'bag';
+    } else {
+      this.gaitSpeed = this.turning = 0;
+    }
+    this.ret = MOTIONS[this.motion](this.to, m);
+    // There is no previous pose to blend from when a place first opens.
+    if (!this.posed) { this.snap(); this.posed = true; }
     if (this.blend < 1) {
       this.blend = Math.min(1, this.blend + dt / this.blendT);
       const k = smooth(0, 1, this.blend);
       for (let i = 0; i < POSE; i++) this.pose[i] = lerp(this.from[i], this.to[i], k);
     } else this.pose.set(this.to);
+    if (this.slide?.chair) {
+      // Bring the weight over the feet when leaving or settling onto a seat.
+      const f = this.slide.t / this.slide.T;
+      const lean = Math.sin(Math.PI * (this.slide.chair === 'sit' ? smooth(0.3, 1, f) : smooth(0, 0.72, f)));
+      this.pose[P.HIP_R] += 0.20 * lean; this.pose[P.SPINE] += 0.15 * lean;
+      this.pose[P.NECK] -= 0.16 * lean;
+    }
     this.body.pos = [this.x, this.y, this.z]; this.body.yaw = this.yaw;
     this.body.apply(this.pose);
   }
@@ -189,8 +216,8 @@ export class Live {
   private rise(a: Actor, then: () => void): void {
     const s = a.seat!, out = s.out ?? this.place.near(a.x, a.y);
     a.path = []; a.arrive = null;
-    a.set('idle', {}, s.style === 'bed' ? 1 : 0.75);
-    a.slide = { x0: a.x, y0: a.y, a0: a.yaw, x1: out[0], y1: out[1], a1: Math.atan2(out[1] - a.y, out[0] - a.x), t: 0, T: s.style === 'bed' ? 1.1 : 0.85, done: () => { a.seat = null; then(); } };
+    a.set('idle', {}, s.style === 'bed' ? 1 : 0.62);
+    a.slide = { x0: a.x, y0: a.y, a0: a.yaw, x1: out[0], y1: out[1], a1: Math.atan2(out[1] - a.y, out[0] - a.x), t: 0, T: s.style === 'bed' ? 1.1 : 0.85, chair: s.style === 'bed' ? undefined : 'rise', done: () => { a.seat = null; then(); } };
     a.tea = 0; a.held = null;
   }
   /** Walk there, then sit down or stand as the spot asks. */
@@ -204,7 +231,7 @@ export class Live {
       const at = (s ?? q)!;
       if (s) a.seat = s; else a.stand = q!;
       const [x1, y1] = this.sitting(a, at);
-      a.slide = { x0: a.x, y0: a.y, a0: a.yaw, x1, y1, a1: at.yaw, t: 0, T: s ? 0.95 : 0.45, done: then };
+      a.slide = { x0: a.x, y0: a.y, a0: a.yaw, x1, y1, a1: at.yaw, t: 0, T: s ? 0.95 : 0.45, chair: s && s.style !== 'bed' ? 'sit' : undefined, done: then };
       if (s?.table !== undefined) a.teaAt = 0;
     });
   }
@@ -262,13 +289,17 @@ export class Live {
     this.talk(t);
     this.serve(t);
     this.game?.update(t, dt);
-    for (const a of this.actors) this.move(a, t, dt);
+    const manual = this.me && this.me.manualSpeed > 0 && !this.me.seat && !this.me.slide && !this.me.inGame && !this.me.leaving ? this.me : null;
+    for (const a of this.actors) {
+      if (a === manual) a.set('walk', { speed: a.manualSpeed }, 0.18);
+      else this.move(a, t, dt);
+    }
     for (let i = this.actors.length - 1; i >= 0; i--) if (this.actors[i].gone) this.actors.splice(i, 1);
     for (let i = this.bubbles.length - 1; i >= 0; i--) if (t > this.bubbles[i].until || this.bubbles[i].who.gone) this.bubbles.splice(i, 1);
     this.stage.people.length = 0;
     for (const a of this.actors) {
       if (a.hidden) continue;
-      if (!a.path.length && !a.slide && !a.inGame) this.perform(a, t);
+      if (a !== manual && !a.path.length && !a.slide && !a.inGame) this.perform(a, t);
       a.act(t, dt);
       this.place.probe([a.x, a.y, 0], this.mix[0], this.mix[1], a.body.probe);
       this.stage.people.push(a.body);
@@ -297,8 +328,12 @@ export class Live {
   private move(a: Actor, t: number, dt: number): void {
     if (a.slide) {
       const s = a.slide; s.t += dt;
-      const k = smooth(0, 1, s.t / s.T); a.x = lerp(s.x0, s.x1, k); a.y = lerp(s.y0, s.y1, k); a.yaw = s.a0 + turn(s.a0, s.a1) * smooth(0, 0.8, s.t / s.T);
-      if (a.seat && !s.done) this.perform(a, t); else if (a.seat && a.motion === 'walk') this.perform(a, t); else if (a.motion === 'walk') a.set('idle', {}, 0.4);
+      const f = s.t / s.T, sit = s.chair === 'sit', rise = s.chair === 'rise';
+      const k = smooth(rise ? 0.32 : 0, sit ? 0.78 : 1, f);
+      a.x = lerp(s.x0, s.x1, k); a.y = lerp(s.y0, s.y1, k);
+      a.yaw = s.a0 + turn(s.a0, s.a1) * smooth(rise ? 0.4 : 0, sit ? 0.6 : 1, f);
+      if (a.seat && !rise && (sit ? f >= 0.45 : !s.done || a.motion === 'walk')) this.perform(a, t);
+      else if (a.motion === 'walk') a.set('idle', {}, 0.35);
       if (s.t >= s.T) { a.slide = null; s.done?.(); }
       return;
     }
@@ -313,7 +348,10 @@ export class Live {
       if (d < 0.62 && Math.abs(turn(dir, Math.atan2(dy, dx))) < 0.8 && o.path.length && o.who.seed > a.who.seed) speed *= 0.25;
       else if (d < 0.42 && Math.abs(turn(dir, Math.atan2(dy, dx))) < 1.2) { const s = turn(dir, Math.atan2(dy, dx)) > 0 ? -1 : 1, nx = a.x + Math.cos(dir + (s * Math.PI) / 2) * dt * 0.5, ny = a.y + Math.sin(dir + (s * Math.PI) / 2) * dt * 0.5, c = this.place.cell(nx, ny); if (c >= 0 && this.place.free[c]) { a.x = nx; a.y = ny; } }
     }
-    a.set('walk', { speed }, 0.3); a.extra.speed = speed;
+    // Rotate into tight corners before striding out. Ease up at the final destination.
+    speed *= 1 - 0.85 * smooth(0.45, 2.6, Math.abs(turn(a.yaw, dir)));
+    if (a.path.length === 1) speed = Math.min(speed, Math.sqrt(6 * Math.hypot(px - a.x, py - a.y)));
+    a.set('walk', { speed }, 0.22);
     if (this.step(a, px, py, speed, dt)) {
       a.path.shift();
       if (!a.path.length) { const f = a.arrive; a.arrive = null; if (f) f(); if (!a.path.length && !a.slide) a.set('idle', {}, 0.35); }

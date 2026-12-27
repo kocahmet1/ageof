@@ -209,7 +209,7 @@ export class PixiRenderer implements IPixiRenderer {
 
   constructor() {
     this.entities = new EntityRenderer(this.spriteRig);
-    this.scenery = new TownScenery(this.townArt, this.entities.entityContainer);
+    this.scenery = new TownScenery(this.townArt, this.entities.entityContainer, this.sky, this.terrain.noise);
     this.townLife = new TownLife(this.townArt, this.entities.entityContainer, this.scenery.shadows, this.entities.actorFrames);
     this.entities.town = this.scenery;
 
@@ -1960,6 +1960,17 @@ export class PixiRenderer implements IPixiRenderer {
       }
     };
 
+    const street = (sx: number, sy: number) => {
+      const engine = this.engine, origin = engine?.config.townOrigin;
+      if (!origin || !engine || engine.players[engine.humanPlayerId]?.civ !== 'turkiye' ||
+          this.mode.kind !== 'normal' || this.callbacks.isModalOpen?.() || !this.callbacks.onStreet) return false;
+      const pt = screenToTile(sx, sy, (x,y) => this.terrain.getElevationAt(x,y));
+      if (Math.abs(pt.x-origin.x-68) > 58 || Math.abs(pt.y-origin.y-68) > 49) return false;
+      this.keysDown.clear();
+      this.callbacks.onStreet(pt.x, pt.y);
+      return true;
+    };
+
     this.boundWheel = (e: WheelEvent) => {
       e.preventDefault();
 
@@ -1976,6 +1987,7 @@ export class PixiRenderer implements IPixiRenderer {
       const { sx, sy } = this.getCanvasPointerCoords(canvas, e);
       const worldPt = this.screenToWorld(sx, sy);
 
+      if (e.deltaY < 0 && this.targetZoom === MAX_ZOOM && street(worldPt.x, worldPt.y)) return;
       this.zoomAnchorScreenX = sx;
       this.zoomAnchorScreenY = sy;
       this.zoomAnchorWorldX = worldPt.x;
@@ -1987,6 +1999,11 @@ export class PixiRenderer implements IPixiRenderer {
 
     this.boundKeyDown = (e: KeyboardEvent) => {
       if (isTypingTarget(e.target)) return;
+
+      if (e.code === 'F2' && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && street(this.camWorldX, this.camWorldY)) {
+        e.preventDefault();
+        return;
+      }
 
       // Rotate Gate placement with R or Tab
       if (

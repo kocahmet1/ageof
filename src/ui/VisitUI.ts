@@ -44,16 +44,15 @@ export class VisitUI {
   private who(id: number): string { return workerPerson(id).name; }
 
   private load(): Promise<InsideView | null> {
-    return (this.loading ??= import('../inside/Inside').then(async ({ InsideView }) => {
+    return (this.loading ??= import('../inside/Inside').then(({ InsideView }) => {
       const v = new InsideView(this.host, {
         onLeft: (id) => { const { engine, renderer } = this.now(); if (!engine) return; engine.issueCommand({ type: 'leave_place', playerId: engine.humanPlayerId, unitId: id }); const u = engine.units.get(id); if (u && renderer) { renderer.setSelection([id]); renderer.centerCameraOnTile(u.x, u.y); } },
-        onClosed: () => { this.showHud(true); this.watching = null; this.chipState = '?'; const { engine, renderer } = this.now(), p = this.last && engine ? findPlace(engine.buildings, this.last) : undefined; if (p && renderer) renderer.centerCameraOnTile(p.cx, p.cy); },
+        onClosed: (tile) => { this.showHud(true); this.watching = null; this.chipState = '?'; const { engine, renderer } = this.now(), p = this.last && engine ? findPlace(engine.buildings, this.last) : undefined; if (tile) renderer?.centerCameraOnTile(tile.x, tile.y); else if (p && renderer) renderer.centerCameraOnTile(p.cx, p.cy); },
         daylight: () => this.now().engine?.config.daylight ?? 'cycle',
         volume: () => graphics.current.volume,
       });
       this.view = v;
-      await v.prepare();
-      return v.lastError ? null : v;
+      return v;
     }).catch((e) => { console.error('Close-up view could not be loaded:', e); return null; }));
   }
   private last: string | null = null;
@@ -74,17 +73,40 @@ export class VisitUI {
     this.sound.play({ sound: 'move_order', x: u.x, y: u.y });
     this.watching = worker; this.following = true;
     renderer.setSelection([worker]); renderer.follow(worker, FOLLOW_ZOOM);
-    void this.load();
+    void this.load().then(v => v?.prepare());
   }
   /** The player moved the camera himself. */
   released(): void { this.following = false; this.chipState = '?'; }
 
+  async street(x: number, y: number): Promise<void> {
+    const { engine, renderer } = this.now();
+    if (!engine || !renderer || this.inside || this.entering) return;
+    this.entering = true;
+    this.dismiss();
+    this.watching = null; this.following = false; this.last = null;
+    renderer.follow(null);
+    try {
+      const view = await this.load();
+      if (!view || this.now().engine !== engine) return;
+      this.showHud(false);
+      if (!await view.openStreet(engine, x, y)) this.showHud(true);
+    } finally {
+      this.entering = false; this.chipState = '?'; this.state = '?';
+    }
+  }
+
   private async enter(place: TownPlace, worker: number | null): Promise<void> {
     const { engine, renderer } = this.now(); if (!engine || !renderer || this.inside || this.entering) return;
     this.entering = true; this.last = place.id;
-    const v = await this.load();
-    if (v) { renderer.follow(null); this.showHud(false); if (!(await v.open(engine, place, worker))) this.showHud(true); }
-    this.entering = false; this.chipState = '?'; this.state = '?';
+    try {
+      const view = await this.load();
+      if (!view || this.now().engine !== engine) return;
+      renderer.follow(null);
+      this.showHud(false);
+      if (!await view.open(engine, place, worker)) this.showHud(true);
+    } finally {
+      this.entering = false; this.chipState = '?'; this.state = '?';
+    }
   }
   private entering = false;
 

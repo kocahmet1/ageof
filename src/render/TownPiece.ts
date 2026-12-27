@@ -1,10 +1,13 @@
-import { Container, Sprite } from 'pixi.js';
+import { Container, Sprite, type TextureSource } from 'pixi.js';
+import type { Sky } from './Sky';
 import type { Art } from './TownArt';
+import { TownFacade } from './TownFacade';
 
 /** One model standing in the world: its strips, its shadow and its lit windows. */
 export class TownPiece {
   readonly strips: Sprite[] = [];
   private readonly glows: Sprite[] = [];
+  private facade: TownFacade | null = null;
   readonly shade: Sprite | null;
   private version = -1;
   private shown = false;
@@ -23,6 +26,7 @@ export class TownPiece {
   }
 
   private rebuild(): void {
+    this.releaseFacade();
     const cuts = this.art.strips(), k = this.art.scale * this.scale;
     this.version = this.art.version;
     while (this.strips.length > cuts.length) this.strips.pop()!.destroy();
@@ -51,6 +55,7 @@ export class TownPiece {
       if (this.strips.length) this.scene.addChild(...this.strips);
       if (this.shade) this.shadows.addChild(this.shade);
     } else {
+      this.releaseFacade();
       for (const s of this.strips) s.removeFromParent();
       for (const g of this.glows) g.removeFromParent();
       this.shade?.removeFromParent();
@@ -59,8 +64,31 @@ export class TownPiece {
 
   get visible(): boolean { return this.shown; }
 
+  /** Only the full-size building files have a whole texture to themselves.
+   * Keep the batched sprites while streaming or looking at the town from afar. */
+  finish(zoom: number, night: number, sky: Sky, noise: TextureSource): void {
+    if (zoom > 1.35 && this.art.data.file && this.art.scale < 1) {
+      if (!this.facade) {
+        this.lights(0);
+        this.facade = new TownFacade(this.art, this.scene, this.strips, sky, noise);
+        for (const s of this.strips) s.visible = false;
+      }
+      this.facade.update(zoom, night, sky.hour, this.strips[0].tint);
+    } else {
+      this.releaseFacade();
+      this.lights(night);
+    }
+  }
+
+  private releaseFacade(): void {
+    if (!this.facade) return;
+    this.facade.destroy();
+    this.facade = null;
+    for (const s of this.strips) s.visible = true;
+  }
+
   /** Lights behind the windows, 0 by day. */
-  lights(amount: number): void {
+  private lights(amount: number): void {
     if (amount < 0.03 || !this.shown) {
       for (const g of this.glows) g.visible = false;
       return;

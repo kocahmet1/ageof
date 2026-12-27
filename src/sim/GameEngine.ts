@@ -1034,7 +1034,7 @@ export class GameEngine implements IGameEngine {
           : 'Baretli, turuncu yelekli vatandaşlar emrinizde. Sokaktaki halk kendi işine bakar.',
         'info'
       );
-      this.addAlert('Bir işçi seçip dükkâna, kahveye, eve ya da sahaya sağ tıklayın: peşinden içeri girersiniz.', 'info');
+      this.addAlert('F2 ile sokağa inin. İşçiyle içeri girmek için onu seçip bir dükkâna, eve veya sahaya sağ tıklayın.', 'info');
     }
     void spawn;
   }
