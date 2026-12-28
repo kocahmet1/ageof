@@ -22,6 +22,7 @@ import { TownScenery } from './TownScenery';
 import { setSunBearing } from './HeightField';
 import { openPlaceAt, placesOf } from '../town/Places';
 import { TOWN_PLAN, isTownMatch, nextSkin, plotOf, skinOffset } from '../town/Town';
+import { getUnitVisualSpec } from '../inside/combatProfiles';
 import { VillageRoadLayer } from './VillageRoads';
 import { SIM_DT } from '../core/types';
 import { formationTargets } from '../sim/Formation';
@@ -2227,41 +2228,46 @@ export class PixiRenderer implements IPixiRenderer {
     const engine = this.engine;
     if (!engine || !this.callbacks.onZoomIntoCity) return;
 
+    const isControllable = (u: UnitEntity): boolean => {
+      if (
+        u.ownerId !== engine.humanPlayerId ||
+        u.hp <= 0 ||
+        u.garrisonedInId !== null ||
+        u.npc ||
+        u.type === 'civilian' ||
+        u.visit?.inside
+      ) {
+        return false;
+      }
+      const spec = getUnitVisualSpec(u.type);
+      return spec.kind === 'human' || spec.kind === 'mounted';
+    };
+
     let targetX = tileX;
     let targetY = tileY;
     let unitId: number | null = null;
 
-    // 1. If a single living, non-garrisoned human villager is selected (and either requested or nearby), drive that worker.
-    if (this.selectedIds.length === 1) {
-      const sel = engine.units.get(this.selectedIds[0]);
-      if (
-        sel &&
-        sel.ownerId === engine.humanPlayerId &&
-        sel.type === 'villager' &&
-        sel.hp > 0 &&
-        sel.garrisonedInId === null &&
-        !sel.visit?.inside &&
-        (preferSelected || Math.hypot(sel.x - tileX, sel.y - tileY) <= 14)
-      ) {
-        unitId = sel.id;
-        targetX = sel.x;
-        targetY = sel.y;
+    // 1. If friendly soldier(s) or a villager are selected (and either requested via Z or nearby), drive the closest selected controllable unit!
+    if (this.selectedIds.length >= 1) {
+      let bestSelDist = preferSelected ? Infinity : 14;
+      for (const id of this.selectedIds) {
+        const sel = engine.units.get(id);
+        if (!sel || !isControllable(sel)) continue;
+        const d = Math.hypot(sel.x - tileX, sel.y - tileY);
+        if (d < bestSelDist) {
+          bestSelDist = d;
+          unitId = sel.id;
+          targetX = sel.x;
+          targetY = sel.y;
+        }
       }
     }
 
-    // 2. Otherwise, bind to the closest friendly villager within 5.5 tiles of the zoom cursor so you step directly into their shoes.
+    // 2. Otherwise, bind to the closest friendly controllable soldier or villager within cursor reach so you step directly into their boots.
     if (unitId === null) {
       let bestDist = preferSelected ? 8.0 : 5.5;
       for (const u of engine.units.values()) {
-        if (
-          u.ownerId !== engine.humanPlayerId ||
-          u.type !== 'villager' ||
-          u.hp <= 0 ||
-          u.garrisonedInId !== null ||
-          u.visit?.inside
-        ) {
-          continue;
-        }
+        if (!isControllable(u)) continue;
         const d = Math.hypot(u.x - tileX, u.y - tileY);
         if (d < bestDist) {
           bestDist = d;

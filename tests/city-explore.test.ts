@@ -17,8 +17,9 @@ import {
   isInsideCityTiles,
   tileToCity,
 } from '../src/inside/cityMath';
-import { districtName } from '../src/inside/CityLive';
+import { districtName, isControllableFriendlyUnit, isFriendlySoldierUnit } from '../src/inside/CityLive';
 import { buildCombatPerson, getUnitVisualSpec, projectilePose3D } from '../src/inside/combatProfiles';
+import { buildViewmodelTransform } from '../src/inside/CombatRenderer';
 import { MOTIONS, type MotionName } from '../src/inside/Motions';
 import { readRest, Skeleton } from '../src/inside/Skeleton';
 
@@ -305,5 +306,127 @@ describe('3D continuous city exploration', () => {
     const bulletMid = projectilePose3D(makeProj('bullet', 0.5, 0.2), origin, header.stream);
     const rockMid = projectilePose3D(makeProj('trebuchet_rock', 0.5, 4.0), origin, header.stream, 4.6);
     expect(rockMid.z).toBeGreaterThan(bulletMid.z + 6);
+  });
+
+  it('classifies controllable friendly soldiers/villagers and produces right-handed 1st-person viewmodel transforms', () => {
+    const engine = new GameEngine({ ...config, peaceful: false });
+    const piyade = engine.spawnUnit(0, 'piyade', 50, 50)!;
+    const knight = engine.spawnUnit(0, 'knight', 52, 50)!;
+    const villager = engine.spawnUnit(0, 'villager', 54, 50)!;
+    const ram = engine.spawnUnit(0, 'battering_ram', 56, 50)!;
+    const enemy = engine.spawnUnit(1, 'archer', 58, 50)!;
+
+    expect(isControllableFriendlyUnit(piyade, 0)).toBe(true);
+    expect(isFriendlySoldierUnit(piyade, 0)).toBe(true);
+    expect(isControllableFriendlyUnit(knight, 0)).toBe(true);
+    expect(isFriendlySoldierUnit(knight, 0)).toBe(true);
+    expect(isControllableFriendlyUnit(villager, 0)).toBe(true);
+    expect(isFriendlySoldierUnit(villager, 0)).toBe(false);
+    expect(isControllableFriendlyUnit(ram, 0)).toBe(false);
+    expect(isControllableFriendlyUnit(enemy, 0)).toBe(false);
+
+    // 1st-person camera-space viewmodel matrix should be strictly right-handed (positive det) & finite
+    const m = buildViewmodelTransform([10, 20, 1.7], [1, 0, 0], [0, -1, 0], [0, 0, 1], 0.42, 0.2, -0.2, 0.1, 0.05, 0, 0.8);
+    for (let i = 0; i < 16; i++) expect(Number.isFinite(m[i])).toBe(true);
+    const det =
+      m[0] * (m[5] * m[10] - m[6] * m[9]) -
+      m[4] * (m[1] * m[10] - m[2] * m[9]) +
+      m[8] * (m[1] * m[6] - m[2] * m[5]);
+    expect(det).toBeCloseTo(0.8 ** 3, 4);
+  });
+
+  it('pauses autonomous AI for directControlUnitId while ticking cooldowns and executes player-aimed ranged shots', () => {
+    const engine = new GameEngine({ ...config, peaceful: false });
+    const piyade = engine.spawnUnit(0, 'piyade', 60, 60)!;
+    const enemy = engine.spawnUnit(1, 'militia', 64, 60)!;
+    enemy.hp = 8; // Single Post-Imperial piyade bullet deals ~10 net pierce damage
+
+    // Under direct FPS control, stepping engine should NOT autonomously fire at the adjacent enemy
+    engine.directControlUnitId = piyade.id;
+    piyade.attackCooldown = 0.2;
+    for (let i = 0; i < 10; i++) engine.step();
+    expect(piyade.attackCooldown).toBe(0);
+    expect(piyade.attackCount ?? 0).toBe(0);
+
+    // Player aims and pulls trigger directly at the enemy!
+    engine.drainSoundEvents();
+    const shot = engine.performDirectFpsAttack(piyade.id, enemy.x, enemy.y, enemy.id, 'unit');
+    expect(shot.fired).toBe(true);
+    expect(shot.kind).toBe('ranged');
+    expect(shot.targetId).toBe(enemy.id);
+    expect(piyade.attackCooldown).toBeGreaterThan(0);
+
+    // Second pull immediately while on cooldown is rejected cleanly
+    const blocked = engine.performDirectFpsAttack(piyade.id, enemy.x, enemy.y, enemy.id, 'unit');
+    expect(blocked.fired).toBe(false);
+
+    // A genuine bullet projectile was spawned and kills the enemy when the sim advances!
+    const myProjs = [...engine.projectiles.values()].filter((p) => p.sourceId === piyade.id);
+    expect(myProjs.length).toBe(1);
+    expect(myProjs[0].type).toBe('bullet');
+    const sounds = engine.drainSoundEvents();
+    expect(sounds.some((s) => s.sound === 'rifle_fire')).toBe(true);
+
+    for (let i = 0; i < 20; i++) engine.step();
+    expect(engine.units.has(enemy.id)).toBe(false);
+    expect(piyade.kills).toBe(1);
+
+    // Hero Poyraz Alp fires his iconic 3-arrow fan volley on direct FPS fire!
+    const hero = engine.spawnUnit(0, 'poyraz_alp', 60, 64)!;
+    const target2 = engine.spawnUnit(1, 'knight', 66, 64)!;
+    const volley = engine.performDirectFpsAttack(hero.id, target2.x, target2.y, target2.id, 'unit');
+    expect(volley.fired).toBe(true);
+    expect(volley.kind).toBe('ranged');
+    const heroArrows = [...engine.projectiles.values()].filter((p) => p.sourceId === hero.id);
+    expect(heroArrows.length).toBe(3);
+  });
+
+  it('executes direct FPS melee strikes (units & buildings), awards kill credit, and allows monk direct healing', () => {
+    const engine = new GameEngine({ ...config, peaceful: false });
+    const knight = engine.spawnUnit(0, 'knight', 70, 70)!;
+    const enemy = engine.spawnUnit(1, 'archer', 71.2, 70)!;
+    enemy.hp = 10;
+
+    engine.directControlUnitId = knight.id;
+    const hit = engine.performDirectFpsAttack(knight.id, enemy.x, enemy.y, enemy.id, 'unit');
+    expect(hit.fired).toBe(true);
+    expect(hit.kind).toBe('melee');
+    expect(hit.hit).toBe(true);
+    expect(hit.killed).toBe(true);
+    expect(hit.damage).toBeGreaterThan(0);
+    expect(knight.kills).toBe(1);
+    expect(engine.units.has(enemy.id)).toBe(false);
+
+    // Direct melee strike against a hostile building deals real structural damage
+    const enemyBldg = [...engine.buildings.values()].find((b) => b.ownerId === 1)!;
+    expect(enemyBldg).toBeDefined();
+    knight.attackCooldown = 0;
+    knight.x = enemyBldg.tileX - 0.6;
+    knight.y = enemyBldg.tileY + enemyBldg.sizeY * 0.5;
+    const bHpBefore = enemyBldg.hp;
+    const bHit = engine.performDirectFpsAttack(
+      knight.id,
+      enemyBldg.tileX + enemyBldg.size * 0.5,
+      enemyBldg.tileY + enemyBldg.sizeY * 0.5,
+      enemyBldg.id,
+      'building',
+    );
+    expect(bHit.fired).toBe(true);
+    expect(bHit.hit).toBe(true);
+    expect(enemyBldg.hp).toBeLessThan(bHpBefore);
+
+    // Direct Monk heal restores HP on an injured friendly soldier
+    const monk = engine.spawnUnit(0, 'monk', 74, 70)!;
+    const wounded = engine.spawnUnit(0, 'man_at_arms', 76, 70)!;
+    wounded.hp = 20;
+    const heal = engine.performDirectFpsAttack(monk.id, wounded.x, wounded.y, wounded.id, 'unit');
+    expect(heal.fired).toBe(true);
+    expect(heal.kind).toBe('heal');
+    expect(heal.hit).toBe(true);
+    expect(wounded.hp).toBeGreaterThan(20);
+
+    // Killing the directly controlled unit automatically clears directControlUnitId
+    engine.killUnit(knight.id, 1);
+    expect(engine.directControlUnitId).toBeNull();
   });
 });

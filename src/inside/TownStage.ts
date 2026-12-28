@@ -469,7 +469,7 @@ export class TownStage {
     this.stage.height = H;
 
     const aspect = W / Math.max(1, H);
-    const viewProj = m4mul(perspective(lens.fov, aspect, 0.12, 520), lookAt(lens.eye, lens.at));
+    const viewProj = m4mul(perspective(lens.fov, aspect, 0.06, 520), lookAt(lens.eye, lens.at));
     this.stage.view = viewProj;
 
     // Camera basis for frustum culling and sky dome

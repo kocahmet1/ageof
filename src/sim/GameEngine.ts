@@ -2,6 +2,7 @@
 // Pure TypeScript with zero DOM or PixiJS imports so it runs cleanly in both browser and headless Vitest.
 
 import type {
+  DirectFpsActionResult,
   IGameEngine,
   PlayerScoreBreakdown,
   ResolvedBuildingStats,
@@ -290,6 +291,7 @@ export class GameEngine implements IGameEngine {
   gameSpeed = 1.0;
   winnerTeam: number | null = null;
   victoryReason: string | null = null;
+  directControlUnitId: number | null = null;
 
   private readonly combatSystem = new CombatSystem();
   private readonly economySystem = new EconomySystem();
@@ -1645,6 +1647,23 @@ export class GameEngine implements IGameEngine {
     } finally {
       this.inExplicitCommand = prev;
     }
+  }
+
+  performDirectFpsAttack(
+    unitId: number,
+    aimTileX: number,
+    aimTileY: number,
+    targetEntityId: number | null,
+    targetKind: 'unit' | 'building' | 'ground',
+  ): DirectFpsActionResult {
+    return this.combatSystem.performDirectFpsAttack(
+      this,
+      unitId,
+      aimTileX,
+      aimTileY,
+      targetEntityId,
+      targetKind,
+    );
   }
 
   /** Run a command as given, leaving any plans the units have alone. */
@@ -4002,6 +4021,9 @@ export class GameEngine implements IGameEngine {
     }
 
     unit.hp = 0;
+    if (this.directControlUnitId === unitId) {
+      this.directControlUnitId = null;
+    }
     this.units.delete(unitId);
     if (isNpc) {
       this.npcUnits.delete(unit);

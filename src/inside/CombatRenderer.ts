@@ -868,6 +868,43 @@ export function childTransform(parent: M4, ox: number, oy: number, oz: number, p
   return m4mul(parent, local);
 }
 
+/**
+ * Builds a right-handed 4x4 world transform anchored to the 1st-person camera eye:
+ * local +X points straight forward (camF), +Y points left (-camR), +Z points up (camU).
+ * This matches CombatRenderer's weapon axes (+X gun barrels/bows, +Z melee blades).
+ */
+export function buildViewmodelTransform(
+  eye: V3,
+  camF: V3,
+  camR: V3,
+  camU: V3,
+  fwd: number,
+  right: number,
+  up: number,
+  pitchOff = 0,
+  yawOff = 0,
+  rollOff = 0,
+  scale = 1,
+): M4 {
+  const base = m4();
+  // Column 0 = +X = camF
+  base[0] = camF[0]; base[1] = camF[1]; base[2] = camF[2];
+  // Column 1 = +Y = -camR
+  base[4] = -camR[0]; base[5] = -camR[1]; base[6] = -camR[2];
+  // Column 2 = +Z = camU
+  base[8] = camU[0]; base[9] = camU[1]; base[10] = camU[2];
+  // Translation in camera basis
+  base[12] = eye[0] + camF[0] * fwd + camR[0] * right + camU[0] * up;
+  base[13] = eye[1] + camF[1] * fwd + camR[1] * right + camU[1] * up;
+  base[14] = eye[2] + camF[2] * fwd + camR[2] * right + camU[2] * up;
+
+  if (Math.abs(pitchOff) < 1e-4 && Math.abs(yawOff) < 1e-4 && Math.abs(rollOff) < 1e-4 && Math.abs(scale - 1) < 1e-4) {
+    return base;
+  }
+  const local = makeCombatTransform(0, 0, 0, yawOff, pitchOff, rollOff, scale);
+  return m4mul(base, local);
+}
+
 const MAX_VFX_QUADS = 768;
 const VFX_FLOATS_PER_VERT = 9; // x,y,z, u,v, r,g,b,a
 
