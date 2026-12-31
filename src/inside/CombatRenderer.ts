@@ -32,17 +32,7 @@ export type CombatMeshId =
   | 'round_shield'
   | 'kite_shield'
   | 'buckler'
-  | 'kettle'
-  | 'great_helm'
-  | 'spiked_helm'
-  | 'turban'
-  | 'modern_helm'
-  | 'kalpak'
-  | 'plate'
-  | 'mail'
-  | 'tactical'
   | 'quiver'
-  | 'cape'
   | 'backpack'
   | 'horse_body'
   | 'horse_barded_body'
@@ -139,7 +129,7 @@ uniform vec3 uEye;
 uniform vec3 uSunDir;
 uniform vec3 uSunCol;
 uniform vec4 uKeyMap;
-uniform sampler2D uShadow;
+uniform highp sampler2DShadow uShadow;
 uniform vec3 uSkyTop;
 uniform vec3 uSkyHor;
 uniform vec3 uGroundAmb;
@@ -162,10 +152,10 @@ float shadowAt(vec4 kl, float ndl) {
   float bias = max(0.0014, 0.004 * (1.0 - ndl));
   float px = uKeyMap.x * uKeyMap.y;
   float s = 0.0;
-  s += p.z - bias < texture(uShadow, p.xy + vec2(-px, -px)).r ? 1.0 : 0.0;
-  s += p.z - bias < texture(uShadow, p.xy + vec2( px, -px)).r ? 1.0 : 0.0;
-  s += p.z - bias < texture(uShadow, p.xy + vec2(-px,  px)).r ? 1.0 : 0.0;
-  s += p.z - bias < texture(uShadow, p.xy + vec2( px,  px)).r ? 1.0 : 0.0;
+  s += texture(uShadow, vec3(p.xy + vec2(-px, -px), p.z - bias));
+  s += texture(uShadow, vec3(p.xy + vec2( px, -px), p.z - bias));
+  s += texture(uShadow, vec3(p.xy + vec2(-px,  px), p.z - bias));
+  s += texture(uShadow, vec3(p.xy + vec2( px,  px), p.z - bias));
   return mix(1.0, s * 0.25, uKeyMap.z);
 }
 
@@ -464,10 +454,22 @@ function buildAllCombatMeshes(): { verts: Float32Array; indices: Uint32Array; sp
   make('scimitar', () => {
     b.cylZ(0, 0, -0.14, 0.06, 0.018, 0.019, 6, LEATHER, 0.22);
     b.box(0, 0, 0.07, 0.03, 0.18, 0.022, GOLD, 0.78);
-    // Segmented curved blade curving slightly forward (+X)
-    b.box(0.01, 0, 0.26, 0.055, 0.015, 0.34, STEEL, 0.88);
-    b.box(0.055, 0, 0.56, 0.064, 0.014, 0.32, STEEL, 0.9);
-    b.box(0.13, 0, 0.82, 0.05, 0.012, 0.24, STEEL, 0.92);
+    // Join the bevels along a continuous curve from the guard to the point.
+    const section = (t: number): V3[] => {
+      const x = .18 * t ** 2.6, z = .075 + .88 * t;
+      const w = (.026 + .012 * t) * (1 - t ** 12);
+      return [[x + w, 0, z], [x, w * .28, z], [x - w, 0, z], [x, -w * .28, z]];
+    };
+    let last = section(0);
+    for (let j = 1; j <= 12; j++) {
+      const next = section(j / 12);
+      for (let i = 0; i < 4; i++) {
+        const k = (i + 1) % 4;
+        if (j === 12) b.tri(last[i], last[k], next[i], STEEL, .9);
+        else b.quad(last[i], last[k], next[k], next[i], STEEL, .9);
+      }
+      last = next;
+    }
   });
 
   make('spear', () => {
@@ -543,8 +545,12 @@ function buildAllCombatMeshes(): { verts: Float32Array; indices: Uint32Array; sp
     b.box(0.24, 0, 0.05, 0.56, 0.085, 0.12, GUNMETAL, 0.58); // heavy body
     b.box(0.18, -0.09, -0.02, 0.16, 0.10, 0.16, OLIVE, 0.2); // ammo box
     b.cylX(0.50, 1.14, 0, 0.06, 0.024, 0.02, 8, DARK_STEEL, 0.72); // heavy barrel
-    b.box(0.88, -0.08, -0.14, 0.02, 0.02, 0.32, GUNMETAL, 0.5); // bipod legs
-    b.box(0.88, 0.08, -0.14, 0.02, 0.02, 0.32, GUNMETAL, 0.5);
+    // Bipod folded under the barrel while carried.
+    b.cylY(.88, -.048, .048, .036, .025, .025, 8, GUNMETAL, .5);
+    for (const y of [-.036, .036]) {
+      b.cylX(.55, .88, y, .021, .01, .014, 6, GUNMETAL, .5);
+      b.box(.55, y, .021, .028, .026, .05, GUNMETAL, .5);
+    }
   });
 
   make('hand_cannon', () => {
@@ -577,75 +583,13 @@ function buildAllCombatMeshes(): { verts: Float32Array; indices: Uint32Array; sp
     b.box(0.02, -0.07, 0.12, 0.32, 0.012, 0.07, GOLD, 0.82);
   });
 
-  // ---------------- Helmets (attached to B.HEAD)
-  make('kettle', () => {
-    b.ellipsoid(0.005, 0, 0.11, 0.118, 0.106, 0.10, 12, 7, STEEL, 0.82);
-    b.cylZ(0.005, 0, 0.085, 0.105, 0.165, 0.125, 14, DARK_STEEL, 0.78);
-  });
-
-  make('great_helm', () => {
-    b.cylZ(0.01, 0, 0.01, 0.20, 0.118, 0.112, 12, STEEL, 0.88);
-    b.ellipsoid(0.01, 0, 0.20, 0.112, 0.108, 0.04, 10, 5, STEEL, 0.88);
-    b.box(0.118, 0, 0.11, 0.022, 0.15, 0.022, GUNMETAL, 0.4); // visor slit
-    b.box(0.118, 0, 0.10, 0.024, 0.024, 0.16, GOLD, 0.85); // gold cross bar
-    // Vivid team plume!
-    b.ellipsoid(-0.02, 0, 0.26, 0.11, 0.038, 0.07, 8, 5, WHITE, 0.18, 1.0);
-  });
-
-  make('spiked_helm', () => {
-    b.ellipsoid(0.005, 0, 0.11, 0.115, 0.105, 0.105, 12, 7, STEEL, 0.85);
-    b.cylZ(0.005, 0, 0.20, 0.30, 0.025, 0.003, 6, GOLD, 0.88);
-    b.cylZ(0.005, 0, 0.07, 0.10, 0.122, 0.122, 12, WHITE, 0.25, 1.0);
-  });
-
-  make('turban', () => {
-    b.ellipsoid(0.0, 0, 0.135, 0.145, 0.14, 0.095, 12, 7, WHITE, 0.12, 0.65);
-    b.ellipsoid(0.02, 0, 0.16, 0.11, 0.10, 0.07, 10, 6, WHITE, 0.1);
-    b.ellipsoid(0.135, 0, 0.145, 0.026, 0.026, 0.036, 6, 4, GOLD, 0.88);
-  });
-
-  make('modern_helm', () => {
-    b.ellipsoid(0.0, 0, 0.115, 0.126, 0.118, 0.102, 12, 7, OLIVE, 0.16);
-    b.box(0.08, 0, 0.095, 0.09, 0.16, 0.032, OLIVE, 0.16); // front lip
-    b.box(0.115, 0, 0.125, 0.03, 0.14, 0.038, GUNMETAL, 0.55); // tactical goggles band
-  });
-
-  make('kalpak', () => {
-    b.cylZ(0.0, 0, 0.085, 0.22, 0.115, 0.108, 12, [0.16, 0.12, 0.1], 0.08);
-    b.ellipsoid(0.0, 0, 0.22, 0.105, 0.10, 0.03, 10, 4, WHITE, 0.2, 1.0);
-  });
-
-  // ---------------- Chest Armor & Back Props (attached to B.CHEST)
-  make('plate', () => {
-    b.box(0.02, 0, 0.10, 0.24, 0.34, 0.30, STEEL, 0.84); // cuirass
-    b.ellipsoid(0.0, 0.22, 0.22, 0.095, 0.08, 0.085, 8, 5, STEEL, 0.88); // L pauldron
-    b.ellipsoid(0.0, -0.22, 0.22, 0.095, 0.08, 0.085, 8, 5, STEEL, 0.88); // R pauldron
-    b.box(0.145, 0, 0.08, 0.02, 0.14, 0.26, WHITE, 0.22, 1.0); // team surcoat panel
-  });
-
-  make('mail', () => {
-    b.ellipsoid(0.0, 0.21, 0.22, 0.08, 0.068, 0.072, 8, 5, DARK_STEEL, 0.65);
-    b.ellipsoid(0.0, -0.21, 0.22, 0.08, 0.068, 0.072, 8, 5, DARK_STEEL, 0.65);
-    b.box(0.132, 0, 0.08, 0.02, 0.16, 0.22, WHITE, 0.2, 1.0);
-  });
-
-  make('tactical', () => {
-    b.box(0.02, 0, 0.09, 0.24, 0.33, 0.28, OLIVE, 0.12);
-    b.box(0.142, -0.07, 0.02, 0.04, 0.07, 0.11, [0.19, 0.24, 0.16], 0.1); // mag pouches
-    b.box(0.142, 0.07, 0.02, 0.04, 0.07, 0.11, [0.19, 0.24, 0.16], 0.1);
-  });
-
+  // Armor and headwear are skinned with the body in UniformMesh.
   make('quiver', () => {
     b.cylZ(-0.15, -0.06, -0.08, 0.28, 0.046, 0.056, 8, LEATHER, 0.22);
     // Feathered arrow fletchings sticking out
     b.cylZ(-0.15, -0.08, 0.28, 0.40, 0.008, 0.008, 4, WHITE, 0.1);
     b.cylZ(-0.13, -0.04, 0.28, 0.41, 0.008, 0.008, 4, WHITE, 0.1, 1.0);
     b.cylZ(-0.17, -0.05, 0.28, 0.39, 0.008, 0.008, 4, WHITE, 0.1);
-  });
-
-  make('cape', () => {
-    b.quad([-0.14, -0.20, 0.24], [-0.14, 0.20, 0.24], [-0.28, 0.28, -0.58], [-0.28, -0.28, -0.58], WHITE, 0.12, 1.0);
-    b.quad([-0.14, 0.20, 0.24], [-0.14, -0.20, 0.24], [-0.28, -0.28, -0.58], [-0.28, 0.28, -0.58], WHITE, 0.12, 0.85);
   });
 
   make('backpack', () => {

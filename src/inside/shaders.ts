@@ -119,6 +119,7 @@ uniform vec4 uGaze;       // where the eyes look (yaw, pitch), iris darkness, ti
 uniform vec4 uPaint;      // stubble, brows, lips, age
 uniform vec3 uHair;
 uniform float uFade;
+uniform float uArmorFlash;
 vec3 probe(vec3 n){ vec3 q = n * n; return q.x * (n.x > 0.0 ? uProbe[0] : uProbe[1]) + q.y * (n.y > 0.0 ? uProbe[2] : uProbe[3]) + q.z * (n.z > 0.0 ? uProbe[4] : uProbe[5]); }
 float lineD(float a, float w){ return smoothstep(w, 0.0, abs(a)); }
 void bump(inout vec3 n, float h){ vec3 dx = dFdx(vP), dy = dFdy(vP); float hx = dFdx(h), hy = dFdy(h); vec3 r1 = cross(dy, n), r2 = cross(n, dx); float det = dot(dx, r1), ad = abs(det); if (ad > 1e-13) n = normalize(ad * n - sign(det) * (hx * r1 + hy * r2)); }
@@ -140,6 +141,38 @@ vec3 cloth(int m, inout float h, inout float gloss){
   else if (t == 10) { float z = r.z; float b = smoothstep(0.012, 0.008, abs(abs(r.y) - 0.118)) ; c = mix(c, d, max(b, smoothstep(0.045, 0.040, abs(z - s)))); }
   else if (t == 11) { h += noise(r * 300.0) * 0.0003; c *= 0.85 + 0.25 * noise(r * 60.0); }
   else if (t == 12) { float b = step(0.5, fract(r.z * 11.0 * s)); c = mix(c, d, b * k.w); }
+  else if (t == 13) { // Stitched diamonds on a padded gambeson.
+    vec2 q = abs(fract(vec2(u.x + u.y, u.x - u.y) * 14.0) - .5);
+    float puff = smoothstep(.0, .23, min(q.x, q.y));
+    float detail = 1. - smoothstep(.005, .023, px);
+    c *= mix(.91, .57 + .48 * puff, detail);
+    h += .003 * puff * detail;
+  }
+  else if (t == 14) { // Staggered rows of mail, fading to their mean beyond pixel resolution.
+    vec2 q = u * vec2(64., 90.);
+    q.x += .5 * mod(floor(q.y), 2.);
+    float ring = 1. - smoothstep(.055, .17, abs(length(fract(q) - .5) - .34));
+    float detail = 1. - smoothstep(.001, .007, px);
+    c *= mix(.49, .14 + .76 * ring, detail);
+    h += .0016 * ring * detail;
+  }
+  else if (t == 15) { // Small overlapping plates with a raised rim and rivet.
+    vec2 q = fract(u * vec2(25., 21.)) - .5;
+    float edge = max(abs(q.x), abs(q.y + .14 * q.x * q.x));
+    float rim = smoothstep(.34, .45, edge);
+    float pin = 1. - smoothstep(.045, .085, length(q - vec2(0., .22)));
+    float detail = 1. - smoothstep(.004, .016, px);
+    c *= mix(.83, .91 + .28 * q.y - .53 * rim + .72 * pin, detail);
+    h += .002 * (pin - rim + q.y) * detail;
+  }
+  else if (t == 16) { // Brushed metal
+    c *= .85 + .13 * noise(r * vec3(85., 85., 400.));
+  }
+  else if (t == 17) { // Olive, earth and sand patches stay fixed to the moving uniform.
+    float camo = noise(r * vec3(19., 19., 31.)) + .42 * noise(r * 69.);
+    c = mix(c, d, smoothstep(.62, .68, camo));
+    c = mix(c, vec3(.33, .27, .146), smoothstep(.88, .93, camo));
+  }
   return c;
 }
 void main(){
@@ -177,6 +210,7 @@ void main(){
     float st = noise(vec3(vUV * vec2(700.0, 60.0), 1.0)) * 0.6 + noise(vec3(vR.xy * 900.0, vR.z * 120.0)) * 0.4; al = uHair * uHair * (0.55 + 0.9 * st); if (m == 15) al *= 0.9; if (uPat[4].w > 0.0) al = mix(al, vec3(0.55), uPat[4].w * smoothstep(0.35, 0.75, noise(vR * 420.0) * 0.5 + st * 0.5)); gloss = 0.42; h += st * 0.0006; ao = mix(ao, ao * ao, 0.35);
   } else {
     al = cloth(m, h, gloss);
+    if (m == 6 || m == 11 || m == 13) al = mix(al, vec3(1., .85, .72), clamp(uArmorFlash, 0., .75));
     // buttons and the edge of a shirt front
     if ((m == 5 && uPat[5].w < 0.0) || (m == 6 && uPat[6].w < 0.0)) { if (vR.x > 0.0) { float y = vR.y; al *= 1.0 - 0.35 * smoothstep(0.0022, 0.0008, abs(abs(y - 0.0) - 0.0155)); float z = fract(vR.z / 0.086) - 0.5; float b = length(vec2(y, z * 0.086)); al = mix(al, uPal2[m] * 1.0, smoothstep(0.0060, 0.0050, b)); h += smoothstep(0.0065, 0.0045, b) * 0.0010; } }
   }
@@ -187,6 +221,16 @@ void main(){
   vec3 c = al * (amb * aoc + dif * mix(1.0, ao, 0.35));
   float rough = mix(0.9, 0.18, gloss), a2 = rough * rough * rough * rough; vec3 hv = normalize(L + v); float nh = max(dot(n, hv), 0.0); float D = a2 / (3.14159 * pow(nh * nh * (a2 - 1.0) + 1.0, 2.0)); float F = 0.04 + 0.96 * pow(1.0 - max(dot(hv, v), 0.0), 5.0); c += min(D, 16.0) * F * 0.25 * dif * ao;
   float fr = pow(1.0 - max(dot(n, v), 0.0), 4.0); vec3 rr = reflect(-v, n); c += probe(rr) * (0.03 + 0.24 * fr) * (0.25 + 0.75 * gloss) * ao; if (m > 4) c += al * probe(-v) * fr * 0.30 * ao; // soft edge of cloth
+  // Polished surfaces reflect the dark ground, bright horizon and cooler sky.
+  float surface = uPat[m].x;
+  if (m > 4 && m < 15 && (surface == 15.0 || surface == 16.0)) {
+    float sky = smoothstep(-.07, .12, rr.z);
+    float rim = 1.0 - smoothstep(.0, .22, abs(rr.z - .16));
+    vec3 env = probe(rr) * mix(vec3(.065, .05, .044), vec3(.25, .32, .42), sky);
+    env += probe(rr) * (rim * .78 + fr * .38);
+    float sheen = pow(nh, 34.) * .76 + pow(nh, 180.) * 1.6;
+    c = .16 * c + al * (env + key * sheen) * ao;
+  }
   if (spk > 0.0) { vec3 up = normalize(vec3(0.0, 0.0, 1.0) + v * 0.9); c += uProbe[4] * smoothstep(0.965, 0.985, dot(rr, up)) * 1.2; }
   oC = vec4(finish(c), uFade);
 }`.replace('(void)0;', '');
