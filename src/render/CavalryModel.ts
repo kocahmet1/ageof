@@ -1350,78 +1350,9 @@ function drawSaddleAndStirrups(
 // 5. Heroic 3D Armored Rider (integrated with ArmorParts.ts!)
 // ============================================================================
 
-function drawRider(
-  m: Model,
-  rXf: Xform,
-  mountXf: Xform,
-  spec: MountSpec,
-  p: ActorPose,
-  reins: { bitL: V; bitR: V },
-  pelvisBase: V,
-  travelling: boolean,
-  charging: boolean,
-  attacking: boolean,
-  dying: boolean,
-  bounce: number,
-  wind: number,
-  thrust: number,
-  release: number
-): void {
-  const { phase, team } = p;
-  const t = TAU * phase;
-  const recoil = p.recoil ? 1 : 0;
-  const combo = p.combo ?? 0;
-
-  // Dynamic torso lean & twist
-  const leanFwd = dying
-    ? 0.0
-    : (charging ? 0.34 : travelling ? 0.14 : 0.04) + thrust * 0.22 - wind * 0.14 - recoil * 0.18;
-  const twistYaw = dying
-    ? 0.0
-    : spec.archer
-      ? -0.48 - release * 0.34
-      : attacking
-        ? combo === 1
-          ? -wind * 0.55 + thrust * 0.65
-          : -wind * 0.36 + thrust * 0.44
-        : travelling
-          ? Math.sin(t) * 0.09
-          : Math.sin(t * 0.5) * 0.08;
-
-  const ct = Math.cos(twistYaw);
-  const st = Math.sin(twistYaw);
-  const localDir = (fx: number, fy: number, fz: number): V =>
-    rXf.dir([fx * ct - fy * st, fx * st + fy * ct, fz]);
-  const torsoLen = 12.6;
-  const hip: V = pelvisBase;
-  const chest: V = [
-    hip[0] + Math.sin(leanFwd) * torsoLen,
-    hip[1],
-    hip[2] + Math.cos(leanFwd) * torsoLen,
-  ];
-  const neck: V = [
-    chest[0] + Math.sin(leanFwd * 0.8) * 2.2,
-    chest[1],
-    chest[2] + Math.cos(leanFwd * 0.8) * 2.4,
-  ];
-  const head: V = [
-    neck[0] + Math.sin(leanFwd * 0.5) * 1.4,
-    neck[1],
-    neck[2] + 4.4,
-  ];
-  const belt = lerp(hip, chest, 0.24);
-  const shoulderOff = (s: number): V => [
-    chest[0] - st * (s * 4.9),
-    chest[1] + ct * (s * 4.9),
-    chest[2] + 0.6,
-  ];
-  const shL = shoulderOff(-1);
-  const shR = shoulderOff(1);
-
-  const teamC = clothInk(team);
-  const teamRaw = team & 0xffffff;
-  const trimC = spec.trim;
-
+/** Shared by the strategy renderer and the city wardrobe. */
+export function riderLook(p: ActorPose, spec = getMountSpec(p), charging = p.tactic === 'charge') {
+  const teamRaw = p.team & 0xffffff;
   // Choose authentic AoE IV rider armor, helm, shield & weapon!
   let cuirassInk = leather;
   let legInk = darkLeather;
@@ -1588,6 +1519,90 @@ function drawRider(
     weaponStyle = 'spear';
     pauldronStyle = 'mail';
   }
+
+  return {
+    cuirassInk, legInk, helmStyle, shieldStyle, shieldScale, weaponStyle, pauldronStyle,
+    drawMantle, drawCape, capeFur, mirrorDisc,
+    trim: spec.trim, heavy: spec.heavy,
+  };
+}
+
+function drawRider(
+  m: Model,
+  rXf: Xform,
+  mountXf: Xform,
+  spec: MountSpec,
+  p: ActorPose,
+  reins: { bitL: V; bitR: V },
+  pelvisBase: V,
+  travelling: boolean,
+  charging: boolean,
+  attacking: boolean,
+  dying: boolean,
+  bounce: number,
+  wind: number,
+  thrust: number,
+  release: number
+): void {
+  const { phase, team } = p;
+  const t = TAU * phase;
+  const recoil = p.recoil ? 1 : 0;
+  const combo = p.combo ?? 0;
+
+  // Dynamic torso lean & twist
+  const leanFwd = dying
+    ? 0.0
+    : (charging ? 0.34 : travelling ? 0.14 : 0.04) + thrust * 0.22 - wind * 0.14 - recoil * 0.18;
+  const twistYaw = dying
+    ? 0.0
+    : spec.archer
+      ? -0.48 - release * 0.34
+      : attacking
+        ? combo === 1
+          ? -wind * 0.55 + thrust * 0.65
+          : -wind * 0.36 + thrust * 0.44
+        : travelling
+          ? Math.sin(t) * 0.09
+          : Math.sin(t * 0.5) * 0.08;
+
+  const ct = Math.cos(twistYaw);
+  const st = Math.sin(twistYaw);
+  const localDir = (fx: number, fy: number, fz: number): V =>
+    rXf.dir([fx * ct - fy * st, fx * st + fy * ct, fz]);
+  const torsoLen = 12.6;
+  const hip: V = pelvisBase;
+  const chest: V = [
+    hip[0] + Math.sin(leanFwd) * torsoLen,
+    hip[1],
+    hip[2] + Math.cos(leanFwd) * torsoLen,
+  ];
+  const neck: V = [
+    chest[0] + Math.sin(leanFwd * 0.8) * 2.2,
+    chest[1],
+    chest[2] + Math.cos(leanFwd * 0.8) * 2.4,
+  ];
+  const head: V = [
+    neck[0] + Math.sin(leanFwd * 0.5) * 1.4,
+    neck[1],
+    neck[2] + 4.4,
+  ];
+  const belt = lerp(hip, chest, 0.24);
+  const shoulderOff = (s: number): V => [
+    chest[0] - st * (s * 4.9),
+    chest[1] + ct * (s * 4.9),
+    chest[2] + 0.6,
+  ];
+  const shL = shoulderOff(-1);
+  const shR = shoulderOff(1);
+
+  const teamC = clothInk(team);
+  const teamRaw = team & 0xffffff;
+  const trimC = spec.trim;
+
+  const {
+    cuirassInk, legInk, helmStyle, shieldStyle, shieldScale, weaponStyle, pauldronStyle,
+    drawMantle, drawCape, capeFur, mirrorDisc,
+  } = riderLook(p, spec, charging);
 
   // 1) Seated legs hugging saddle flaps & boots nestled in golden stirrups!
   for (const s of [-1, 1]) {

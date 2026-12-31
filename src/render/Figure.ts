@@ -391,7 +391,7 @@ function dressMedievalTownsfolk(look: UnitLook, civ: CivId, style: number): Unit
   return look;
 }
 
-function resolveLook(p: ActorPose): UnitLook {
+export function resolveLook(p: ActorPose): UnitLook {
   const { type, job, variant } = p;
   const civ: CivId = p.civ ?? 'britons';
   const sar = civ === 'saracens';

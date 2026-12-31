@@ -1,8 +1,10 @@
-// Living 3D city & real-time RTS battle simulation: drives the player's villager while
+// Living 3D city & real-time RTS battle simulation: drives the player's villager or soldier while
 // synchronizing nearby friendly/enemy armies, mounts, siege engines, falling corpses,
 // live ballistic projectiles, explosions/smoke/burning buildings, and Turkish street life.
-import type { IGameEngine } from '../core/contracts';
-import type { BuildingEntity, ProjectileEntity, UnitEntity, VisualEffectEvent } from '../core/types';
+import type { DirectFpsActionResult, IGameEngine } from '../core/contracts';
+import type { BuildingEntity, ProjectileEntity, UnitEntity, UnitTypeId, VisualEffectEvent } from '../core/types';
+import { UNITS } from '../sim/GameData';
+import { METRES_PER_TILE } from '../town/Town';
 import { Actor, type Bubble } from './Live';
 import { pick, workerPerson } from './Folk';
 import { rgb, type Wardrobe } from './People';
@@ -39,6 +41,20 @@ import {
 } from './CombatRenderer';
 import type { TownAtmosphere, TownStage } from './TownStage';
 
+/** Returns true if an RTS unit can be directly controlled in 3D FPS/TPS city mode (friendly human/mounted villager or soldier). */
+export function isControllableFriendlyUnit(u: UnitEntity, humanPlayerId: number): boolean {
+  if (u.ownerId !== humanPlayerId || u.hp <= 0 || u.garrisonedInId !== null || u.npc || u.type === 'civilian') {
+    return false;
+  }
+  const spec = getUnitVisualSpec(u.type);
+  return spec.kind === 'human' || spec.kind === 'mounted';
+}
+
+/** Returns true if an RTS unit is a directly controllable friendly combat soldier (non-villager). */
+export function isFriendlySoldierUnit(u: UnitEntity, humanPlayerId: number): boolean {
+  return isControllableFriendlyUnit(u, humanPlayerId) && u.type !== 'villager';
+}
+
 const STREET_CHATS: ReadonlyArray<readonly [string, string]> = [
   ['Selamünaleyküm, kolay gelsin!', 'Aleykümselam, sağ olasın usta.'],
   ['Hayırlı işler, nasıl gidiyor?', 'Çok şükür, koşturuyoruz işte.'],
@@ -66,6 +82,7 @@ interface SyncedUnit {
   teamHex: string;
   isHostile: boolean;
   isFriendlyVillager: boolean;
+  isFriendlyControllable: boolean;
   isCombat: boolean;
   vx: number;
   vy: number;
@@ -181,8 +198,17 @@ function projMeshFor(type: ProjectileEntity['type']): CombatMeshId {
   }
 }
 
+export interface NearbyCityPerson {
+  unitId: number;
+  actor: Actor;
+  isFriendlyVillager: boolean;
+  isFriendlyControllable: boolean;
+  isHostile: boolean;
+  displayName: string;
+}
+
 export class CityLive {
-  readonly me: Actor;
+  me: Actor;
   readonly npcs = new Map<number, SyncedUnit>();
   readonly sieges = new Map<number, SyncedSiege>();
   readonly corpses: CorpseRecord[] = [];
@@ -191,12 +217,30 @@ export class CityLive {
   readonly overheadTags: CombatOverheadTag[] = [];
   doors: CityDoor[] = [];
 
-  /** Current player role (kept modular so future iterations can add direct 'soldier' FPS control). */
-  readonly controlRole: 'villager' = 'villager';
+  /** Current player role: 'villager' or direct FPS combat 'soldier'. */
+  controlRole: 'villager' | 'soldier' = 'villager';
   unitId: number | null;
   now = 0;
 
-  // Player villager survival & combat HUD state
+  // Controlled unit visual & combat specs
+  meSpec: UnitVisualSpec = getUnitVisualSpec('villager');
+  meUnitType: UnitTypeId = 'villager';
+  meTeamColor: V3 = [0.85, 0.25, 0.22];
+  meTeamHex = '#ef4444';
+  meIsRanged = false;
+  meIsMonk = false;
+  meAttackStat = 3;
+  meWeaponRangeM = 3.0;
+  meCooldown = 0;
+  meReloadDur = 1.0;
+  meAttackAge = 9;
+  meKills = 0;
+  meMoveSpeed = 0;
+  recoil = 0;
+  hitMarker = 0;
+  hitMarkerKill = false;
+
+  // Player survival & combat HUD state
   myHp = 40;
   myMaxHp = 40;
   myDead = false;
@@ -209,14 +253,15 @@ export class CityLive {
 
   private readonly particles: Particle[] = [];
   private readonly later: Array<{ at: number; f: () => void }> = [];
+  private readonly trackedMyProj = new Map<number, { x: number; y: number }>();
   private doorRefreshAt = -1;
   private lastBldgCount = -1;
   private lastEffectTick = -1;
   private buildingSmokeAccum = 0;
   private moving = false;
   private mySwingUntil = -1;
-  private myAttackOrderUntil = -1;
   private prevMyHp = 40;
+  private meStridePhase = 0;
 
   constructor(
     private readonly townStage: TownStage,
@@ -229,7 +274,7 @@ export class CityLive {
     startYaw: number,
     unitId: number | null,
   ) {
-    this.unitId = unitId;
+    this.unitId = null;
     const who = workerPerson(unitId ?? 1001);
     this.me = new Actor(who, wardrobe, false);
     this.me.own = true;
@@ -248,122 +293,397 @@ export class CityLive {
     this.refreshDoors();
   }
 
-  /** Binds control to a living human RTS villager (optionally snapping me to that unit's position). */
+  get isSoldier(): boolean {
+    return this.controlRole === 'soldier';
+  }
+
+  get isMounted(): boolean {
+    return this.meSpec.kind === 'mounted';
+  }
+
+  get meEyeHeight(): number {
+    if (this.meSpec.kind === 'mounted') {
+      return this.meSpec.mount === 'camel' ? 2.42 : 2.24;
+    }
+    return this.me.height;
+  }
+
+  /** Releases direct engine AI pause for the currently controlled unit (called on exit/close/switch). */
+  releaseControl(): void {
+    if (this.unitId !== null && this.engine.directControlUnitId === this.unitId) {
+      this.engine.directControlUnitId = null;
+    }
+    this.trackedMyProj.clear();
+  }
+
+  private unitActor(u: UnitEntity, spec: UnitVisualSpec): Actor {
+    const actor = new Actor(buildCombatPerson(u, this.engine.players[u.ownerId]), this.wardrobe, false);
+    switch (spec.attackMotion) {
+      case 'rifleFire': case 'mgFire': case 'crossbowAim': actor.carry = 'longarm'; break;
+      case 'staffCast': case 'thrust': actor.carry = 'pole'; break;
+      case 'bowDraw': actor.carry = 'bow'; break;
+      case 'slash': actor.carry = 'blade'; break;
+      case 'javelinThrow': actor.carry = 'javelin'; break;
+    }
+    return actor;
+  }
+
+  /** Binds direct FPS/TPS control to ANY living friendly villager or soldier (human or mounted). */
   bindUnit(id: number | null, snapToUnit = false): void {
-    this.unitId = id;
+    this.releaseControl();
+    this.unitId = null;
     this.myDead = false;
     this.myDeathAt = -1;
-    if (id === null) return;
-    const u = this.engine.units.get(id);
-    if (!u || u.hp <= 0 || u.ownerId !== this.engine.humanPlayerId || u.type !== 'villager') {
-      this.unitId = null;
+    this.mySwingUntil = -1;
+    this.meAttackAge = 9;
+    this.recoil = 0;
+    this.hitMarker = 0;
+    this.hitMarkerKill = false;
+
+    if (id === null) {
+      this.controlRole = 'villager';
+      this.meSpec = getUnitVisualSpec('villager');
+      this.meUnitType = 'villager';
+      this.meIsRanged = false;
+      this.meIsMonk = false;
+      this.meAttackStat = 3;
+      this.meWeaponRangeM = 3.0;
+      this.meCooldown = 0;
+      this.meReloadDur = 1.0;
+      this.meKills = 0;
       return;
     }
-    this.myHp = u.hp;
-    this.myMaxHp = u.maxHp;
-    this.prevMyHp = u.hp;
-    // Release any prior RTS movement order so the player drives this worker directly
+
+    const u = this.engine.units.get(id);
+    if (!u || !isControllableFriendlyUnit(u, this.engine.humanPlayerId)) {
+      return;
+    }
+
+    this.unitId = id;
+    this.engine.directControlUnitId = id;
+    this.equipControlledUnit(u, snapToUnit);
+    this.npcs.delete(id);
+
+    // Release any prior RTS movement/combat order so the player drives this unit directly
     u.order = { type: 'idle' };
     u.path = [];
     u.pathIndex = 0;
     u.visit = undefined;
+  }
+
+  private equipControlledUnit(u: UnitEntity, snapToUnit: boolean): void {
+    const owner = this.engine.players[u.ownerId];
+    const spec = getUnitVisualSpec(u.type, owner?.civ);
+    const resolved = this.engine.getResolvedUnitStats(u.ownerId, u.type);
+    const def = UNITS[u.type];
+    this.controlRole = u.type === 'villager' ? 'villager' : 'soldier';
+    this.meSpec = spec;
+    this.meUnitType = u.type;
+    this.meTeamColor = rgb(playerColorNum(owner, u.ownerId));
+    this.meTeamHex = playerColorHex(owner, u.ownerId);
+    this.meIsRanged = Boolean(def.projectileType && def.projectileType !== 'none');
+    this.meIsMonk = u.type === 'monk';
+    this.meAttackStat = resolved.attack;
+    this.meWeaponRangeM = Math.max(2.6, resolved.range * METRES_PER_TILE);
+    this.meReloadDur = Math.max(0.18, resolved.reloadTime);
+    this.meCooldown = u.attackCooldown;
+    this.meKills = u.kills ?? 0;
+    this.myHp = u.hp;
+    this.myMaxHp = u.maxHp;
+    this.prevMyHp = u.hp;
+
+    // Rebuild the 3D Actor with this exact soldier/villager's uniform & appearance
+    const prevX = this.me.x;
+    const prevY = this.me.y;
+    const prevYaw = this.me.yaw;
+    const actor = this.unitActor(u, spec);
+    actor.own = true;
+
     if (snapToUnit && u.garrisonedInId === null) {
       const [mx, my] = tileToCity(u.x, u.y, this.origin);
       const [wx, wy] = this.townStage.collider.findWalkableNear(mx, my, this.engine, this.origin);
-      this.me.x = wx;
-      this.me.y = wy;
-      this.me.z = cityGroundZ(wx, wy, this.townStage.header.stream);
-      this.me.set('idle', {}, 0.15);
-      this.me.snap();
-      this.npcs.delete(id);
+      actor.x = wx;
+      actor.y = wy;
+      actor.yaw = Number.isFinite(u.facing) ? u.facing : prevYaw;
+    } else {
+      actor.x = prevX;
+      actor.y = prevY;
+      actor.yaw = prevYaw;
     }
+    actor.z = cityGroundZ(actor.x, actor.y, this.townStage.header.stream);
+    if (spec.kind === 'mounted') {
+      const mountZ = spec.mount === 'camel' ? 1.72 : 1.48;
+      actor.set('rideIdle', { speed: 0, mountZ }, 0.08);
+    } else {
+      actor.set('idle', {}, 0.08);
+    }
+    actor.snap();
+    this.me = actor;
   }
 
-  /** Finds and switches control to the nearest surviving friendly villager (used after death or R swap). */
-  switchToNearestAliveVillager(): boolean {
-    const [curTx, curTy] = this.workerTile();
-    let best: UnitEntity | null = null;
-    let bestD = Infinity;
+  /** Cycles direct FPS control to the next alive friendly soldier (Tab) — or villager if no soldiers exist. */
+  cycleFriendlyUnit(preferSoldier = true): boolean {
+    const humanId = this.engine.humanPlayerId;
+    const soldiers: UnitEntity[] = [];
+    const villagers: UnitEntity[] = [];
     for (const u of this.engine.units.values()) {
-      if (
-        u.ownerId !== this.engine.humanPlayerId ||
-        u.type !== 'villager' ||
-        u.hp <= 0 ||
-        u.garrisonedInId !== null ||
-        u.visit?.inside ||
-        u.id === this.unitId
-      ) {
-        continue;
-      }
-      const d = Math.hypot(u.x - curTx, u.y - curTy);
-      if (d < bestD) {
-        bestD = d;
-        best = u;
-      }
+      if (!isControllableFriendlyUnit(u, humanId) || u.visit?.inside) continue;
+      if (u.type === 'villager') villagers.push(u);
+      else soldiers.push(u);
     }
-    if (!best) return false;
-    this.bindUnit(best.id, true);
-    this.say(this.me, 'Buradayım!', this.now, 1.8);
+    const pool = preferSoldier && soldiers.length > 0 ? soldiers : soldiers.length > 0 ? soldiers : villagers;
+    if (pool.length === 0) return false;
+    if (pool.length === 1 && pool[0].id === this.unitId) return false;
+
+    // If currently a villager jumping into military, pick the nearest soldier; otherwise cycle deterministically by ID
+    let next: UnitEntity;
+    if (!this.isSoldier && preferSoldier && soldiers.length > 0) {
+      const [curTx, curTy] = this.workerTile();
+      next = soldiers.reduce((a, b) =>
+        Math.hypot(a.x - curTx, a.y - curTy) <= Math.hypot(b.x - curTx, b.y - curTy) ? a : b,
+      );
+    } else {
+      pool.sort((a, b) => a.id - b.id);
+      const curIdx = pool.findIndex((u) => u.id === this.unitId);
+      next = pool[(curIdx + 1) % pool.length];
+    }
+
+    this.bindUnit(next.id, true);
+    this.say(this.me, this.isSoldier ? `${this.meSpec.displayName} hazır!` : 'Buradayım!', this.now, 1.8);
     return true;
   }
 
-  /** Direct WASD / Arrow movement in city metres with collision sliding and walk/run animation. */
-  drive(moveX: number, moveY: number, sprint: boolean, dt: number): void {
+  /** Finds and switches control to the nearest surviving friendly unit (preferring soldiers when previously a soldier). */
+  switchToNearestAliveFriendly(preferSoldier = this.isSoldier): boolean {
+    const [curTx, curTy] = this.workerTile();
+    const humanId = this.engine.humanPlayerId;
+    let bestPreferred: UnitEntity | null = null;
+    let bestPrefD = Infinity;
+    let bestAny: UnitEntity | null = null;
+    let bestAnyD = Infinity;
+
+    for (const u of this.engine.units.values()) {
+      if (!isControllableFriendlyUnit(u, humanId) || u.visit?.inside || u.id === this.unitId) continue;
+      const d = Math.hypot(u.x - curTx, u.y - curTy);
+      const isSol = u.type !== 'villager';
+      if (isSol === preferSoldier && d < bestPrefD) {
+        bestPrefD = d;
+        bestPreferred = u;
+      }
+      if (d < bestAnyD) {
+        bestAnyD = d;
+        bestAny = u;
+      }
+    }
+    const pickU = bestPreferred ?? bestAny;
+    if (!pickU) return false;
+    this.bindUnit(pickU.id, true);
+    this.say(this.me, this.isSoldier ? 'Komuta bende!' : 'Buradayım!', this.now, 1.8);
+    return true;
+  }
+
+  /** Backward-compatible helper for switching to the nearest surviving friendly villager. */
+  switchToNearestAliveVillager(): boolean {
+    return this.switchToNearestAliveFriendly(false);
+  }
+
+  /** Executes a direct player-aimed ranged shot, melee strike, or monk heal in the live RTS simulation. */
+  fireDirect(
+    aimCityX: number,
+    aimCityY: number,
+    aimCityZ: number,
+    targetId: number | null,
+    targetKind: 'unit' | 'building' | 'ground',
+    aimYaw: number,
+  ): DirectFpsActionResult {
+    const noRes: DirectFpsActionResult = {
+      fired: false,
+      kind: 'none',
+      hit: false,
+      killed: false,
+      damage: 0,
+      cooldown: this.meCooldown,
+      targetId: null,
+    };
+    if (this.myDead || this.unitId === null) return noRes;
+
+    const [aimTileX, aimTileY] = cityToTile(aimCityX, aimCityY, this.origin);
+    const res = this.engine.performDirectFpsAttack(this.unitId, aimTileX, aimTileY, targetId, targetKind);
+    if (!res.fired) {
+      this.meCooldown = res.cooldown;
+      return res;
+    }
+
+    this.me.yaw = aimYaw;
+    this.meAttackAge = 0;
+    this.meReloadDur = Math.max(0.18, res.cooldown);
+    this.meCooldown = res.cooldown;
+    if (!this.isSoldier) {
+      this.mySwingUntil = this.now + 0.68;
+    }
+
+    const spec = this.meSpec;
+    this.recoil = spec.weaponR === 'mg' ? 0.62 : this.meIsRanged ? 1.0 : 0.88;
+    this.cameraShake = Math.max(
+      this.cameraShake,
+      spec.weaponR === 'hand_cannon'
+        ? 0.26
+        : spec.weaponR === 'rifle' || spec.weaponR === 'mg'
+          ? 0.12
+          : res.hit
+            ? 0.1
+            : 0.05,
+    );
+
+    // Immediate world-space muzzle flash / melee sparks
+    const fwdX = Math.cos(aimYaw);
+    const fwdY = Math.sin(aimYaw);
+    const muzZ = this.me.z + (spec.kind === 'mounted' ? 1.95 : 1.38);
+    if (spec.weaponR === 'rifle' || spec.weaponR === 'mg' || spec.weaponR === 'hand_cannon') {
+      this.spawnMuzzleFlash(
+        this.me.x + fwdX * 0.92,
+        this.me.y + fwdY * 0.92,
+        muzZ,
+        spec.weaponR === 'hand_cannon' ? 1.35 : spec.weaponR === 'mg' ? 0.95 : 0.82,
+      );
+    } else if (res.kind === 'melee') {
+      if (res.hit) {
+        this.spawnSparks(aimCityX, aimCityY, Math.max(this.me.z + 0.9, aimCityZ), 5, [1.0, 0.9, 0.45]);
+      } else {
+        this.spawnSparks(this.me.x + fwdX * 0.9, this.me.y + fwdY * 0.9, muzZ - 0.1, 2, [0.9, 0.92, 1.0]);
+      }
+    } else if (res.kind === 'heal' && res.hit) {
+      this.spawnSparks(aimCityX, aimCityY, aimCityZ + 0.5, 6, [0.35, 1.0, 0.55]);
+    }
+
+    // Immediate hitmarker on melee / heal hits
+    if ((res.kind === 'melee' || res.kind === 'heal') && res.hit) {
+      this.hitMarker = 1.0;
+      this.hitMarkerKill = res.killed;
+    }
+
+    // Track freshly spawned ranged projectiles from our controlled soldier for ballistic impact hitmarkers
+    if (res.kind === 'ranged') {
+      for (const proj of this.engine.projectiles.values()) {
+        if (proj.sourceId === this.unitId && !this.trackedMyProj.has(proj.id)) {
+          const [px, py] = tileToCity(proj.x, proj.y, this.origin);
+          this.trackedMyProj.set(proj.id, { x: px, y: py });
+        }
+      }
+    }
+
+    return res;
+  }
+
+  /** Direct WASD / Arrow movement in city metres with collision sliding, strafing aim, and walk/run/ride animation. */
+  drive(moveX: number, moveY: number, sprint: boolean, dt: number, aimYaw?: number): void {
     if (this.myDead) {
       this.moving = false;
+      this.meMoveSpeed = 0;
       return;
     }
+    const controlled = this.unitId !== null && this.engine.units.get(this.unitId);
+    if (controlled && controlled.type !== this.meUnitType) this.equipControlledUnit(controlled, false);
+    this.meAttackAge += dt;
+    const spec = this.meSpec;
+    const isMounted = spec.kind === 'mounted';
+    const mountZ = spec.mount === 'camel' ? 1.72 : 1.48;
+    const activeAtkDur = Math.min(0.75, Math.max(0.32, this.meReloadDur * 0.82));
+    const isAttacking = this.meAttackAge < activeAtkDur;
+    const atkPhase = clamp(this.meAttackAge / activeAtkDur, 0, 1);
+
     const mag = Math.hypot(moveX, moveY);
+    let actualSpeed = 0;
     if (mag > 1e-3) {
       const nx = moveX / mag;
       const ny = moveY / mag;
-      const speed = sprint ? 5.4 : 2.65;
+      const speed = isMounted
+        ? sprint
+          ? 8.2
+          : 5.0
+        : this.isSoldier
+          ? sprint
+            ? 5.8
+            : 3.1
+          : sprint
+            ? 5.4
+            : 2.65;
       const dx = nx * speed * dt;
       const dy = ny * speed * dt;
       const prevX = this.me.x;
       const prevY = this.me.y;
-      const [cx, cy] = this.townStage.collider.moveWithSlide(prevX, prevY, dx, dy, 0.34, this.engine, this.origin);
+      const radius = isMounted ? 0.42 : 0.34;
+      const [cx, cy] = this.townStage.collider.moveWithSlide(prevX, prevY, dx, dy, radius, this.engine, this.origin);
       this.me.x = cx;
       this.me.y = cy;
       this.me.z = cityGroundZ(cx, cy, this.townStage.header.stream);
       const moved = Math.hypot(cx - prevX, cy - prevY);
-      const actualSpeed = dt > 1e-4 ? moved / dt : 0;
-      const wantYaw = Math.atan2(ny, nx);
-      this.me.yaw += turn(this.me.yaw, wantYaw) * (1 - Math.exp(-dt * 12));
-      this.myAttackOrderUntil = -1;
-      if (actualSpeed > 0.2) {
-        this.me.set('walk', { speed: clamp(actualSpeed, 0.9, 4.4) }, 0.18);
-        this.me.extra.speed = clamp(actualSpeed, 0.9, 4.4);
-        this.moving = true;
-      } else {
-        this.me.set('idle', {}, 0.25);
-        this.moving = false;
-      }
+      actualSpeed = dt > 1e-4 ? moved / dt : 0;
+      const wantYaw =
+        (this.isSoldier && aimYaw !== undefined) || isAttacking
+          ? (aimYaw ?? this.me.yaw)
+          : Math.atan2(ny, nx);
+      this.me.yaw += turn(this.me.yaw, wantYaw) * (1 - Math.exp(-dt * (this.isSoldier ? 16 : 12)));
+      this.moving = actualSpeed > 0.2;
     } else {
-      if (this.now < this.mySwingUntil) {
-        this.me.set('toolSwing', {}, 0.12);
-      } else if (this.me.motion === 'walk' || this.me.motion === 'toolSwing') {
-        this.me.set('idle', {}, 0.25);
+      if (this.isSoldier && aimYaw !== undefined) {
+        this.me.yaw += turn(this.me.yaw, aimYaw) * (1 - Math.exp(-dt * 14));
       }
       this.moving = false;
     }
+    this.meMoveSpeed = actualSpeed;
 
-    // Keep bound RTS UnitEntity synchronized with the worker's live street coordinates & track live combat damage/death!
+    // Pick crisp locomotion / mounted / combat animation for our controlled character
+    if (isMounted) {
+      this.meStridePhase += dt * (2.5 + actualSpeed * 2.1);
+      if (isAttacking) {
+        const mName = spec.attackMotion === 'rideBow' ? 'rideBow' : 'rideSlash';
+        this.me.set(mName, { speed: actualSpeed, phase: atkPhase, mountZ }, 0.12);
+        this.me.extra.speed = actualSpeed;
+        this.me.extra.phase = atkPhase;
+        this.me.extra.mountZ = mountZ;
+      } else {
+        this.me.set('rideIdle', { speed: actualSpeed, mountZ }, 0.2);
+        this.me.extra.speed = actualSpeed;
+        this.me.extra.mountZ = mountZ;
+      }
+    } else if (isAttacking) {
+      this.me.set(spec.attackMotion, { phase: atkPhase }, 0.1);
+      this.me.extra.phase = atkPhase;
+    } else if (this.moving) {
+      const gait = clamp(actualSpeed, 0.9, 4.4);
+      this.me.set('walk', { speed: gait }, 0.18);
+      this.me.extra.speed = gait;
+    } else if (this.now < this.mySwingUntil) {
+      this.me.set('toolSwing', {}, 0.12);
+    } else if (this.me.motion !== 'idle') {
+      this.me.set('idle', {}, 0.22);
+    }
+
+    // Keep bound RTS UnitEntity synchronized with live street coordinates & track combat damage/kills/death!
     if (this.unitId !== null) {
       const u = this.engine.units.get(this.unitId);
       if (!u || u.hp <= 0) {
         this.triggerPlayerDeath();
       } else if (u.garrisonedInId !== null) {
+        this.releaseControl();
         this.unitId = null;
       } else {
         this.myHp = u.hp;
         this.myMaxHp = u.maxHp;
+        this.meCooldown = u.attackCooldown;
+        const kills = u.kills ?? 0;
+        if (kills > this.meKills) {
+          this.meKills = kills;
+          this.hitMarker = 1.0;
+          this.hitMarkerKill = true;
+        }
         if (u.hp < this.prevMyHp - 0.1) {
           const dmg = this.prevMyHp - u.hp;
-          this.myHitVignette = Math.min(1, this.myHitVignette + clamp(dmg / Math.max(10, u.maxHp) * 2.2, 0.38, 0.95));
+          this.myHitVignette = Math.min(1, this.myHitVignette + clamp((dmg / Math.max(10, u.maxHp)) * 2.2, 0.35, 0.95));
           this.cameraShake = Math.max(this.cameraShake, 0.28);
           this.myHitWorldYaw = this.findNearestThreatAngle();
-          this.spawnBlood(this.me.x, this.me.y, this.me.z + 1.15, 5);
+          this.spawnBlood(this.me.x, this.me.y, this.me.z + (isMounted ? 1.85 : 1.15), 5);
         }
         this.prevMyHp = u.hp;
 
@@ -373,10 +693,10 @@ export class CityLive {
         u.x = clamp(tx, 1.5, this.engine.mapWidth - 1.5);
         u.y = clamp(ty, 1.5, this.engine.mapHeight - 1.5);
         u.facing = this.me.yaw;
-        u.animState = this.moving ? 'walk' : this.now < this.mySwingUntil ? 'attack' : 'idle';
+        u.animState = isAttacking ? 'attack' : this.moving ? 'walk' : 'idle';
         u.vx = 0;
         u.vy = 0;
-        if (this.now > this.myAttackOrderUntil && u.order.type !== 'idle') {
+        if (u.order.type !== 'idle') {
           u.order = { type: 'idle' };
           u.path = [];
         }
@@ -386,6 +706,7 @@ export class CityLive {
 
   private triggerPlayerDeath(): void {
     if (this.myDead) return;
+    this.releaseControl();
     this.myDead = true;
     this.myDeathAt = this.now;
     this.myHp = 0;
@@ -395,7 +716,7 @@ export class CityLive {
     this.me.set('dieFall', {}, 0.1);
     this.me.restartMotion();
     this.spawnBlood(this.me.x, this.me.y, this.me.z + 1.0, 9);
-    this.say(this.me, 'Ah... yetişin!', this.now, 2.2);
+    this.say(this.me, this.isSoldier ? 'Şehit düştüm... devam edin!' : 'Ah... yetişin!', this.now, 2.4);
   }
 
   private findNearestThreatAngle(): number {
@@ -420,7 +741,7 @@ export class CityLive {
     return bestYaw;
   }
 
-  /** Rallies nearby friendly military troops toward the worker's current street location via a genuine RTS attack-move order. */
+  /** Rallies nearby friendly military troops toward the player's current street location via a genuine RTS attack-move order. */
   callHelp(): number {
     if (this.myDead) return 0;
     const [tx, ty] = this.workerTile();
@@ -428,6 +749,7 @@ export class CityLive {
     const defenders: number[] = [];
     for (const u of this.engine.units.values()) {
       if (
+        u.id === this.unitId ||
         u.ownerId !== humanId ||
         u.hp <= 0 ||
         u.garrisonedInId !== null ||
@@ -443,7 +765,9 @@ export class CityLive {
       }
     }
     this.lastCallHelpAt = this.now;
-    this.me.gesture = { motion: 'wave', until: this.now + 1.4 };
+    if (!this.isMounted) {
+      this.me.gesture = { motion: 'wave', until: this.now + 1.4 };
+    }
     if (defenders.length > 0) {
       this.engine.issueCommand({
         type: 'move',
@@ -453,7 +777,12 @@ export class CityLive {
         y: ty,
         attackMove: true,
       });
-      this.say(this.me, `Yetişin askerler! (${defenders.length})`, this.now, 2.4);
+      this.say(
+        this.me,
+        this.isSoldier ? `Birlikler buraya! (${defenders.length})` : `Yetişin askerler! (${defenders.length})`,
+        this.now,
+        2.4,
+      );
     } else {
       this.say(this.me, 'Yakında asker yok, dikkat!', this.now, 2.4);
     }
@@ -466,12 +795,12 @@ export class CityLive {
     let target: SyncedUnit | null = null;
     if (preferredId !== undefined) {
       const cand = this.npcs.get(preferredId);
-      if (cand && cand.isHostile && Math.hypot(cand.actor.x - this.me.x, cand.actor.y - this.me.y) <= 4.2) {
+      if (cand && cand.isHostile && Math.hypot(cand.actor.x - this.me.x, cand.actor.y - this.me.y) <= 4.5) {
         target = cand;
       }
     }
     if (!target) {
-      let bestD = 4.0;
+      let bestD = 4.2;
       for (const rec of this.npcs.values()) {
         if (!rec.isHostile) continue;
         const d = Math.hypot(rec.actor.x - this.me.x, rec.actor.y - this.me.y);
@@ -482,21 +811,17 @@ export class CityLive {
       }
     }
     if (!target) return false;
-    this.me.yaw = Math.atan2(target.actor.y - this.me.y, target.actor.x - this.me.x);
-    this.me.set('toolSwing', {}, 0.1);
-    this.me.restartMotion();
-    this.mySwingUntil = this.now + 0.72;
-    this.myAttackOrderUntil = this.now + 0.85;
-    this.engine.issueCommand({
-      type: 'attack',
-      playerId: this.engine.humanPlayerId,
-      unitIds: [this.unitId],
-      targetId: target.unitId,
-    });
-    return true;
+    const yaw = Math.atan2(target.actor.y - this.me.y, target.actor.x - this.me.x);
+    const res = this.fireDirect(target.actor.x, target.actor.y, target.actor.z + 1.1, target.unitId, 'unit', yaw);
+    if (res.fired) {
+      this.me.set('toolSwing', {}, 0.1);
+      this.me.restartMotion();
+      this.mySwingUntil = this.now + 0.72;
+    }
+    return res.fired;
   }
 
-  /** Returns the current RTS tile coordinates of the player worker. */
+  /** Returns the current RTS tile coordinates of the player unit. */
   workerTile(): [number, number] {
     return cityToTile(this.me.x, this.me.y, this.origin);
   }
@@ -560,12 +885,9 @@ export class CityLive {
   }
 
   /** Returns the closest nearby living person (friendly or hostile) within maxDist metres. */
-  nearestPerson(
-    yaw: number,
-    maxDist = 4.2,
-  ): { unitId: number; actor: Actor; isFriendlyVillager: boolean; isHostile: boolean; displayName: string } | null {
+  nearestPerson(yaw: number, maxDist = 4.5): NearbyCityPerson | null {
     if (this.myDead) return null;
-    let best: { unitId: number; actor: Actor; isFriendlyVillager: boolean; isHostile: boolean; displayName: string } | null = null;
+    let best: NearbyCityPerson | null = null;
     let bestScore = Infinity;
     const fx = Math.cos(yaw);
     const fy = Math.sin(yaw);
@@ -582,6 +904,7 @@ export class CityLive {
           unitId: rec.unitId,
           actor: rec.actor,
           isFriendlyVillager: rec.isFriendlyVillager,
+          isFriendlyControllable: rec.isFriendlyControllable,
           isHostile: rec.isHostile,
           displayName: rec.spec.displayName,
         };
@@ -758,36 +1081,19 @@ export class CityLive {
     const skel = actor.body.skeleton;
     const pos = actor.body.pos;
     const yaw = actor.yaw;
+    if (actor.body.look.uniform) actor.body.armorFlash = flash;
 
-    // 1. Helmet on HEAD bone
-    if (spec.helmet !== 'none') {
-      combat.items.push({
-        mesh: spec.helmet,
-        model: skel.hold(B.HEAD, [0, 0, 0], I3, pos, yaw, 1),
-        teamColor,
-        flash,
-      });
-    }
-
-    // 2. Chest armor & back prop on CHEST bone
-    if (spec.chestArmor !== 'none') {
-      combat.items.push({
-        mesh: spec.chestArmor,
-        model: skel.hold(B.CHEST, [0, 0, 0], I3, pos, yaw, 1),
-        teamColor,
-        flash,
-      });
-    }
+    // Rigid equipment only. Clothing and armor follow the actor's skinned pose.
     if (spec.backProp !== 'none') {
       combat.items.push({
         mesh: spec.backProp,
-        model: skel.hold(B.CHEST, [0, 0, 0], I3, pos, yaw, 1),
+        model: skel.hold(B.CHEST, [-0.03, 0, 0], I3, pos, yaw, skel.size),
         teamColor,
         flash,
       });
     }
 
-    // 3. Right-hand weapon (or pickaxe when a villager is working/fighting)
+    // Right-hand weapon (or pickaxe when a villager is working/fighting)
     const weaponR: CombatMeshId | 'none' =
       spec.weaponR !== 'none' ? spec.weaponR : isWorkingOrFighting ? 'pickaxe' : 'none';
     if (weaponR !== 'none') {
@@ -799,7 +1105,7 @@ export class CityLive {
       });
     }
 
-    // 4. Left-hand bow or shield
+    // Left-hand bow or shield
     if (spec.weaponL === 'bow' || spec.weaponL === 'longbow') {
       combat.items.push({
         mesh: spec.weaponL,
@@ -825,36 +1131,49 @@ export class CityLive {
       });
     }
 
-    // 5. Articulated 3D Horse or Camel underneath mounted riders!
+    // Articulated 3D Horse or Camel underneath mounted riders!
     if (spec.kind === 'mounted' && spec.mount !== 'none') {
-      const isCamel = spec.mount === 'camel';
-      const bodyMesh: CombatMeshId =
-        spec.mount === 'armored_horse' ? 'horse_barded_body' : isCamel ? 'camel_body' : 'horse_body';
-      const legMesh: CombatMeshId = isCamel ? 'camel_leg' : 'horse_leg';
-      const gallop = clamp(speed / 4.5, 0, 1);
-      const bounce = gallop > 0.08 ? Math.sin(stridePhase * 2) * 0.045 * gallop : 0;
-      const pitchTilt = gallop > 0.08 ? Math.cos(stridePhase * 2) * 0.06 * gallop : 0;
-      const bodyMat = makeCombatTransform(pos[0], pos[1], pos[2] + bounce, yaw, pitchTilt);
-      combat.items.push({ mesh: bodyMesh, model: bodyMat, teamColor, flash });
+      this.pushMountMeshes(pos, yaw, spec, teamColor, flash, stridePhase, speed);
+    }
+  }
 
-      const hipZ = isCamel ? 1.06 : 0.94;
-      const swingAmp = 0.55 * gallop;
-      const legs: Array<[number, number, number]> = [
-        [0.48, 0.21, 0],
-        [0.48, -0.21, Math.PI * 0.85],
-        [-0.50, 0.21, Math.PI],
-        [-0.50, -0.21, Math.PI * 1.85],
-      ];
-      for (let i = 0; i < legs.length; i++) {
-        const [lx, ly, ph] = legs[i];
-        const ang = Math.sin(stridePhase + ph) * swingAmp;
-        combat.items.push({
-          mesh: legMesh,
-          model: childTransform(bodyMat, lx, ly, hipZ, ang),
-          teamColor,
-          flash,
-        });
-      }
+  private pushMountMeshes(
+    pos: V3,
+    yaw: number,
+    spec: UnitVisualSpec,
+    teamColor: V3,
+    flash: number,
+    stridePhase: number,
+    speed: number,
+  ): void {
+    const combat = this.townStage.combat;
+    const isCamel = spec.mount === 'camel';
+    const bodyMesh: CombatMeshId =
+      spec.mount === 'armored_horse' ? 'horse_barded_body' : isCamel ? 'camel_body' : 'horse_body';
+    const legMesh: CombatMeshId = isCamel ? 'camel_leg' : 'horse_leg';
+    const gallop = clamp(speed / 4.5, 0, 1);
+    const bounce = gallop > 0.08 ? Math.sin(stridePhase * 2) * 0.045 * gallop : 0;
+    const pitchTilt = gallop > 0.08 ? Math.cos(stridePhase * 2) * 0.06 * gallop : 0;
+    const bodyMat = makeCombatTransform(pos[0], pos[1], pos[2] + bounce, yaw, pitchTilt);
+    combat.items.push({ mesh: bodyMesh, model: bodyMat, teamColor, flash });
+
+    const hipZ = isCamel ? 1.06 : 0.94;
+    const swingAmp = 0.55 * gallop;
+    const legs: Array<[number, number, number]> = [
+      [0.48, 0.21, 0],
+      [0.48, -0.21, Math.PI * 0.85],
+      [-0.50, 0.21, Math.PI],
+      [-0.50, -0.21, Math.PI * 1.85],
+    ];
+    for (let i = 0; i < legs.length; i++) {
+      const [lx, ly, ph] = legs[i];
+      const ang = Math.sin(stridePhase + ph) * swingAmp;
+      combat.items.push({
+        mesh: legMesh,
+        model: childTransform(bodyMat, lx, ly, hipZ, ang),
+        teamColor,
+        flash,
+      });
     }
   }
 
@@ -1027,6 +1346,8 @@ export class CityLive {
     this.now = t;
     this.myHitVignette = Math.max(0, this.myHitVignette - dt * 1.8);
     this.cameraShake = Math.max(0, this.cameraShake - dt * 2.4);
+    this.recoil = Math.max(0, this.recoil - dt * 6.5);
+    this.hitMarker = Math.max(0, this.hitMarker - dt * 3.8);
 
     for (let i = this.later.length - 1; i >= 0; i--) {
       if (t >= this.later[i].at) {
@@ -1070,7 +1391,7 @@ export class CityLive {
       const isHostile = Boolean(owner && owner.team !== humanTeam);
       if (isHostile && d2 <= 95 * 95) hostileCount++;
 
-      const spec = getUnitVisualSpec(u.type);
+      const spec = getUnitVisualSpec(u.type, owner?.civ);
       const isCombat = isHostile || (u.type !== 'civilian' && u.type !== 'villager' && !u.npc);
       const limit2 = isCombat ? combatMaxD2 : civMaxD2;
       if (d2 > limit2) continue;
@@ -1090,14 +1411,16 @@ export class CityLive {
 
     const activeHumanIds = new Set<number>();
     const smoothK = 1 - Math.exp(-dt * 12);
+    const damagedHostilePos: Array<[number, number]> = [];
 
     for (let i = 0; i < Math.min(MAX_3D_HUMANS, humanCands.length); i++) {
       const { u, spec, mx, my, d2, isHostile } = humanCands[i];
       activeHumanIds.add(u.id);
       let rec = this.npcs.get(u.id);
-      if (!rec) {
+      // Promotions, dismounting and conversions can all keep the same entity ID.
+      if (!rec || rec.spec !== spec || rec.ownerId !== u.ownerId) {
         const owner = this.engine.players[u.ownerId];
-        const actor = new Actor(buildCombatPerson(u, owner), this.wardrobe, false);
+        const actor = this.unitActor(u, spec);
         actor.x = mx;
         actor.y = my;
         actor.z = cityGroundZ(mx, my, stream);
@@ -1113,6 +1436,7 @@ export class CityLive {
           teamHex: playerColorHex(owner, u.ownerId),
           isHostile,
           isFriendlyVillager: u.ownerId === this.engine.humanPlayerId && u.type === 'villager',
+          isFriendlyControllable: isControllableFriendlyUnit(u, this.engine.humanPlayerId),
           isCombat: isHostile || (u.type !== 'civilian' && u.type !== 'villager' && !u.npc),
           vx: 0,
           vy: 0,
@@ -1154,6 +1478,7 @@ export class CityLive {
       rec.maxHp = u.maxHp;
       if (u.hp < rec.lastHp - 0.1) {
         rec.hitFlash = 1.0;
+        if (isHostile) damagedHostilePos.push([a.x, a.y]);
         if (spec.kind !== 'mounted' && u.animState !== 'attack') rec.flinchUntil = t + 0.34;
         this.spawnBlood(a.x, a.y, a.z + (spec.kind === 'mounted' ? 1.85 : 1.25), 3);
       }
@@ -1224,7 +1549,7 @@ export class CityLive {
       a.act(t, dt);
       fillOutdoorProbe(a.body.probe, atmo.skyTop, atmo.skyHor, atmo.groundAmb, atmo.night, a.x, a.y, lamps);
 
-      // Attach 3D weapons, shields, helmets, armor, and mounts!
+      // Attach weapons, shields and mounts to the posed soldier.
       const drawingBow = isAttacking && (spec.attackMotion === 'bowDraw' || spec.attackMotion === 'rideBow') && atkPhase < 0.62;
       this.pushUnitGear(a, spec, rec.teamColor, rec.hitFlash, isWorking || (isAttacking && u.type === 'villager'), drawingBow, rec.stridePhase, spd);
 
@@ -1311,7 +1636,10 @@ export class CityLive {
       s.yaw += turn(s.yaw, u.facing) * (1 - Math.exp(-dt * 6));
       s.hp = u.hp;
       s.maxHp = u.maxHp;
-      if (u.hp < s.lastHp - 0.1) s.hitFlash = 1.0;
+      if (u.hp < s.lastHp - 0.1) {
+        s.hitFlash = 1.0;
+        if (isHostile) damagedHostilePos.push([s.x, s.y]);
+      }
       s.lastHp = u.hp;
       s.hitFlash = Math.max(0, s.hitFlash - dt * 4);
       s.attackAge += dt;
@@ -1342,6 +1670,31 @@ export class CityLive {
     }
     for (const id of this.sieges.keys()) {
       if (!activeSiegeIds.has(id)) this.sieges.delete(id);
+    }
+
+    // 3b. Detect ballistic projectile hits from our player-controlled soldier for crisp hitmarker feedback!
+    if (this.trackedMyProj.size > 0) {
+      for (const [pid, lastPos] of this.trackedMyProj) {
+        const liveP = this.engine.projectiles.get(pid);
+        if (liveP) {
+          const [px, py] = tileToCity(liveP.x, liveP.y, this.origin);
+          lastPos.x = px;
+          lastPos.y = py;
+        } else {
+          // Projectile impacted! Check if any hostile unit near its impact spot took damage on this frame
+          for (let di = 0; di < damagedHostilePos.length; di++) {
+            const [hx, hy] = damagedHostilePos[di];
+            if ((hx - lastPos.x) ** 2 + (hy - lastPos.y) ** 2 <= 5.5 * 5.5) {
+              if (this.hitMarker < 0.85) {
+                this.hitMarker = 1.0;
+                this.hitMarkerKill = false;
+              }
+              break;
+            }
+          }
+          this.trackedMyProj.delete(pid);
+        }
+      }
     }
 
     // 4. Live 3D Projectiles, Engine Battle Effects & Burning Damaged Buildings
@@ -1378,15 +1731,40 @@ export class CityLive {
     // 5. Update live 3D road traffic & passing freight train
     this.traffic.update(dt, pedCoords);
 
-    // 6. Animate player worker (and draw pickaxe if swinging in self-defense!)
+    // 6. Animate player villager or soldier (+ full 3D armor, weapons, shield & mount!)
     this.me.act(t, dt);
     fillOutdoorProbe(this.me.body.probe, atmo.skyTop, atmo.skyHor, atmo.groundAmb, atmo.night, this.me.x, this.me.y, lamps);
-    if (!hideMe && !this.myDead && t < this.mySwingUntil) {
-      this.townStage.combat.items.push({
-        mesh: 'pickaxe',
-        model: this.me.body.skeleton.hold(B.HAN_R, [0.035, 0, 0], HAND_REST_R, this.me.body.pos, this.me.yaw, 1),
-        teamColor: [0.95, 0.72, 0.2],
-      });
+    if (!this.myDead) {
+      if (!hideMe) {
+        const activeAtkDur = Math.min(0.75, Math.max(0.32, this.meReloadDur * 0.82));
+        const isAttacking = this.meAttackAge < activeAtkDur;
+        const atkPhase = clamp(this.meAttackAge / activeAtkDur, 0, 1);
+        const drawingBow =
+          isAttacking &&
+          (this.meSpec.attackMotion === 'bowDraw' || this.meSpec.attackMotion === 'rideBow') &&
+          atkPhase < 0.62;
+        this.pushUnitGear(
+          this.me,
+          this.meSpec,
+          this.meTeamColor,
+          this.myHitVignette * 0.45,
+          t < this.mySwingUntil,
+          drawingBow,
+          this.meStridePhase,
+          this.meMoveSpeed,
+        );
+      } else if (this.isMounted && this.meSpec.mount !== 'none') {
+        // In 1st-person on horseback/camel, render the 3D mount underneath the player!
+        this.pushMountMeshes(
+          this.me.body.pos,
+          this.me.yaw,
+          this.meSpec,
+          this.meTeamColor,
+          this.myHitVignette * 0.35,
+          this.meStridePhase,
+          this.meMoveSpeed,
+        );
+      }
     }
 
     // 7. Populate Stage.people list for skeletal draw pass

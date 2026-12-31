@@ -151,6 +151,7 @@ uniform vec4 uPaint;      // stubble, brows, lips, age
 uniform vec3 uHair;
 uniform sampler2D uSkin, uCloth;
 uniform float uFade;
+uniform float uArmorFlash;
 vec3 probe(vec3 n){ vec3 q = n * n; return q.x * (n.x > 0.0 ? uProbe[0] : uProbe[1]) + q.y * (n.y > 0.0 ? uProbe[2] : uProbe[3]) + q.z * (n.z > 0.0 ? uProbe[4] : uProbe[5]); }
 float lineD(float a, float w){ return smoothstep(w, 0.0, abs(a)); }
 void bump(inout vec3 n, float h){ vec3 dx = dFdx(vP), dy = dFdy(vP); float hx = dFdx(h), hy = dFdy(h); vec3 r1 = cross(dy, n), r2 = cross(n, dx); float det = dot(dx, r1), ad = abs(det); if (ad > 1e-13) n = normalize(ad * n - sign(det) * (hx * r1 + hy * r2)); }
@@ -322,12 +323,14 @@ vec3 cloth(int m, inout float h, inout float gloss){
   vec2 fw = fwidth(u); float px = max(fw.x, fw.y); float weave = noise(vec3(u * 900.0, 1.0));
   // Collapse yarn to its mean once the weave is smaller than a screen pixel.
   float thread = 1.0 - smoothstep(0.0007, 0.0025, px);
-  vec3 yarn = texture(uCloth,u*2.35).rgb;
-  float threadTone = (t == 2 ? yarn.g : yarn.r) - .502;
-  c *= 1. + 1.19*threadTone;
-  h += (.00015*weave + .00047*(yarn.b-.5))*thread + threadTone*.00068;
-  gloss *= .85 + .24*yarn.b;
-  c *= 0.94 + 0.10 * noise(r * 14.0) + 0.09 * (weave - 0.5) * thread;
+  if (t < 14 || t > 16) {
+    vec3 yarn = texture(uCloth,u*2.35).rgb;
+    float threadTone = (t == 2 ? yarn.g : yarn.r) - .502;
+    c *= 1. + 1.19*threadTone;
+    h += (.00015*weave + .00047*(yarn.b-.5))*thread + threadTone*.00068;
+    gloss *= .85 + .24*yarn.b;
+    c *= 0.94 + 0.10 * noise(r * 14.0) + 0.09 * (weave - 0.5) * thread;
+  }
   if (t == 1) { float a = u.x * 210.0 * s, b = u.y * 170.0 * s; float v = abs(fract(a) - 0.5); float kn = 0.5 + 0.5 * cos(6.2832 * (b + v * 1.1)); float g = smoothstep(0.0, 0.28, v); far = max(far, smoothstep(0.22, 0.69, px * 210.0 * s)); h += (kn * 0.5 + g * 0.6) * 0.0011 * (1.0 - far); c *= mix(0.72 + 0.34 * kn * g, 0.93, far); }
   else if (t == 2) { far = max(far, smoothstep(0.001, 0.0025, px)); float tw = 0.5 + 0.5 * sin((u.x + u.y) * 2600.0); c *= mix(0.86 + 0.22 * tw * noise(vec3(u * 420.0, 3.0)), 0.97, far); float wear = smoothstep(0.35, 0.8, noise(r * vec3(9.0, 11.0, 5.0))) * smoothstep(0.02, 0.09, r.x); c = mix(c, c * 1.5 + 0.03, wear * 0.45); h += tw * 0.0002 * (1.0 - far); }
   else if (t == 3) { float a = fract(u.x * 60.0 * s), q = px * 60.0 * s; float w = mix(0.26, smoothstep(0.30 - q * 0.5, 0.36 + q * 0.5, a) * smoothstep(0.62 + q * 0.5, 0.56 - q * 0.5, a), smoothstep(0.6, 0.25, q)); c = mix(c, d, w * k.w); }
@@ -341,7 +344,39 @@ vec3 cloth(int m, inout float h, inout float gloss){
   else if (t == 10) { float z = r.z; float b = smoothstep(0.012, 0.008, abs(abs(r.y) - 0.118)) ; c = mix(c, d, max(b, smoothstep(0.045, 0.040, abs(z - s)))); }
   else if (t == 11) { h += noise(r * 300.0) * 0.0003; c *= 0.85 + 0.25 * noise(r * 60.0); }
   else if (t == 12) { float b = step(0.5, fract(r.z * 11.0 * s)); c = mix(c, d, b * k.w); }
-  tailoring(m, c, h, px);
+  else if (t == 13) { // Stitched diamonds on a padded gambeson.
+    vec2 q = abs(fract(vec2(u.x + u.y, u.x - u.y) * 14.0) - .5);
+    float puff = smoothstep(.0, .23, min(q.x, q.y));
+    float detail = 1. - smoothstep(.005, .023, px);
+    c *= mix(.91, .57 + .48 * puff, detail);
+    h += .003 * puff * detail;
+  }
+  else if (t == 14) { // Staggered rows of mail, fading to their mean beyond pixel resolution.
+    vec2 q = u * vec2(64., 90.);
+    q.x += .5 * mod(floor(q.y), 2.);
+    float ring = 1. - smoothstep(.055, .17, abs(length(fract(q) - .5) - .34));
+    float detail = 1. - smoothstep(.001, .007, px);
+    c *= mix(.49, .14 + .76 * ring, detail);
+    h += .0016 * ring * detail;
+  }
+  else if (t == 15) { // Small overlapping plates with a raised rim and rivet.
+    vec2 q = fract(u * vec2(25., 21.)) - .5;
+    float edge = max(abs(q.x), abs(q.y + .14 * q.x * q.x));
+    float rim = smoothstep(.34, .45, edge);
+    float pin = 1. - smoothstep(.045, .085, length(q - vec2(0., .22)));
+    float detail = 1. - smoothstep(.004, .016, px);
+    c *= mix(.83, .91 + .28 * q.y - .53 * rim + .72 * pin, detail);
+    h += .002 * (pin - rim + q.y) * detail;
+  }
+  else if (t == 16) { // Brushed metal
+    c *= .85 + .13 * noise(r * vec3(85., 85., 400.));
+  }
+  else if (t == 17) { // Olive, earth and sand patches stay fixed to the moving uniform.
+    float camo = noise(r * vec3(19., 19., 31.)) + .42 * noise(r * 69.);
+    c = mix(c, d, smoothstep(.62, .68, camo));
+    c = mix(c, vec3(.33, .27, .146), smoothstep(.88, .93, camo));
+  }
+  if (t < 14 || t > 16) tailoring(m, c, h, px);
   return c;
 }
 void main(){
@@ -366,6 +401,7 @@ void main(){
     hair(al, h, gloss, fine, m == 15);
   } else {
     al = cloth(m, h, gloss);
+    if (m == 6 || m == 11 || m == 13) al = mix(al, vec3(1., .85, .72), clamp(uArmorFlash, 0., .75));
     // buttons and the edge of a shirt front
     if ((m == 5 && uPat[5].w < 0.0) || (m == 6 && uPat[6].w < 0.0)) { if (vR.x > 0.0) { float y = vR.y; al *= 1.0 - 0.35 * smoothstep(0.0022, 0.0008, abs(abs(y - 0.0) - 0.0155)); float z = fract(vR.z / 0.086) - 0.5; float b = length(vec2(y, z * 0.086)); al = mix(al, uPal2[m] * 1.0, smoothstep(0.0060, 0.0050, b)); h += smoothstep(0.0065, 0.0045, b) * 0.0010; } }
   }
@@ -389,6 +425,16 @@ void main(){
     tangent *= inversesqrt(max(dot(tangent,tangent),.0001));
     float lobe = dot(hv,tangent) - .11;
     c += (key*.026*max(0.,nl) + amb*.053) * exp(-lobe*lobe*16.) * gloss * ao;
+  }
+  // Polished surfaces reflect the dark ground, bright horizon and cooler sky.
+  float surface = uPat[m].x;
+  if (m > 4 && m < 15 && (surface == 15.0 || surface == 16.0)) {
+    float sky = smoothstep(-.07, .12, rr.z);
+    float rim = 1.0 - smoothstep(.0, .22, abs(rr.z - .16));
+    vec3 env = probe(rr) * mix(vec3(.065, .05, .044), vec3(.25, .32, .42), sky);
+    env += probe(rr) * (rim * .78 + fr * .38);
+    float sheen = pow(nh, 34.) * .76 + pow(nh, 180.) * 1.6;
+    c = .16 * c + al * (env + key * sheen) * ao;
   }
   if (spk > 0.0) {
     // A broad reflection of the sky and a small catchlight from the window.

@@ -144,6 +144,10 @@ export class CombatSystem {
         finishedPacking = this.updateTrebuchetPacking(unit, dt);
       }
 
+      if (unit.id === engine.directControlUnitId) {
+        continue;
+      }
+
       if (unit.type === 'monk') {
         this.updateMonk(engine, unit, dt);
         continue;
@@ -1377,7 +1381,8 @@ export class CombatSystem {
     bonusDamage: Partial<Record<ArmorClass, number>>,
     sourceElevation: number,
     isTargetBuilding: boolean,
-    loft = 1
+    loft = 1,
+    directAim = false
   ): void {
     const def = UNITS[attacker.type];
     const speed = def.projectileSpeed ?? 10;
@@ -1385,8 +1390,9 @@ export class CombatSystem {
     let aimX = rawTargetX;
     let aimY = rawTargetY;
 
-    // Ballistics: predictive lead targeting for archers (not Mangonel/Trebuchet)
+    // Ballistics: predictive lead targeting for archers (not Mangonel/Trebuchet; direct FPS aim uses player's crosshair directly)
     if (
+      !directAim &&
       !isTargetBuilding &&
       (hasTech(player, 'ballistics') || attacker.type === HERO) &&
       def.category === 'archer' &&
@@ -1398,8 +1404,8 @@ export class CombatSystem {
       aimY = Math.max(0.5, Math.min(engine.mapHeight - 0.5, rawTargetY + targetVy * flightTime));
     }
 
-    // Accuracy jitter
-    let accuracy = def.accuracy ?? 1.0;
+    // Accuracy jitter (direct player crosshair aim has full manual accuracy)
+    let accuracy = directAim ? 1.0 : (def.accuracy ?? 1.0);
     if (def.category === 'archer' && hasTech(player, 'thumb_ring')) {
       accuracy = 1.0;
     }
@@ -2285,5 +2291,315 @@ export class CombatSystem {
       targetY: boar.y,
     };
     engine.computeUnitPath(unit, boar.x, boar.y);
+  }
+
+  /**
+   * Executes a direct player-aimed FPS ranged shot, melee strike, or monk heal for a
+   * friendly human unit using the real RTS combat stats, armor, projectiles, effects & sounds.
+   */
+  performDirectFpsAttack(
+    engine: GameEngine,
+    unitId: number,
+    aimTileX: number,
+    aimTileY: number,
+    targetEntityId: number | null,
+    targetKind: 'unit' | 'building' | 'ground',
+  ): import('../core/contracts').DirectFpsActionResult {
+    const miss = (cooldown = 0): import('../core/contracts').DirectFpsActionResult => ({
+      fired: false,
+      kind: 'none',
+      hit: false,
+      killed: false,
+      damage: 0,
+      cooldown,
+      targetId: null,
+    });
+    const attacker = engine.units.get(unitId);
+    if (
+      !attacker ||
+      attacker.hp <= 0 ||
+      attacker.ownerId !== engine.humanPlayerId ||
+      attacker.garrisonedInId !== null
+    ) {
+      return miss(0);
+    }
+    if (attacker.attackCooldown > 0) {
+      return miss(attacker.attackCooldown);
+    }
+
+    const attackerPlayer = engine.players[attacker.ownerId];
+    if (!attackerPlayer) return miss(0);
+
+    const def = UNITS[attacker.type];
+    const resolved = resolveUnitStats(attackerPlayer, attacker.type);
+    const attVet = getVeterancyInfo(attacker.kills);
+    const bonusDmg = getEffectiveBonusDamage(attackerPlayer, attacker.type, resolved.attack);
+    let reload = Math.max(0.18, resolved.reloadTime * attVet.reloadMult);
+    if (isAbilityActive(attacker, engine.tick, 'volley_fire')) reload *= 0.74;
+    if (isInspired(attacker, engine.tick)) reload *= 0.88;
+
+    const dxAim = aimTileX - attacker.x;
+    const dyAim = aimTileY - attacker.y;
+    const aimDist = Math.hypot(dxAim, dyAim);
+    const facing = aimDist > 1e-4 ? Math.atan2(dyAim, dxAim) : attacker.facing;
+    attacker.facing = facing;
+    attacker.animState = 'attack';
+
+    // 1. Monk: heal aimed injured ally in range
+    if (attacker.type === 'monk') {
+      const healRange = Math.max(5.5, resolved.range);
+      let ally: UnitEntity | null = null;
+      if (targetKind === 'unit' && targetEntityId !== null) {
+        const cand = engine.units.get(targetEntityId);
+        if (cand && cand.id !== attacker.id && cand.hp > 0 && cand.hp < cand.maxHp && engine.getUnitTeam(cand) === attackerPlayer.team && Math.hypot(cand.x - attacker.x, cand.y - attacker.y) <= healRange + 1) {
+          ally = cand;
+        }
+      }
+      if (!ally) {
+        let bestD = healRange;
+        for (const u of engine.units.values()) {
+          if (u.id === attacker.id || u.hp <= 0 || u.hp >= u.maxHp || u.garrisonedInId !== null) continue;
+          if (engine.getUnitTeam(u) !== attackerPlayer.team) continue;
+          const d = Math.hypot(u.x - attacker.x, u.y - attacker.y);
+          if (d < bestD) { bestD = d; ally = u; }
+        }
+      }
+      attacker.attackCooldown = 0.65;
+      attacker.attackCount = (attacker.attackCount ?? 0) + 1;
+      if (ally) {
+        ally.hp = Math.min(ally.maxHp, ally.hp + 8);
+        engine.addEffect('heal_spark', ally.x, ally.y, '#4ade80', '+8', 14);
+        return { fired: true, kind: 'heal', hit: true, killed: false, damage: 8, cooldown: attacker.attackCooldown, targetId: ally.id };
+      }
+      return { fired: true, kind: 'heal', hit: false, killed: false, damage: 0, cooldown: attacker.attackCooldown, targetId: null };
+    }
+
+    const attackerElev = engine.getElevationAt(attacker.x, attacker.y);
+
+    // 2. Ranged units (Piyade, Makineli Tüfekçi, Archers, Crossbowmen, Skirmishers, Hand Cannoneers, Horse Archers, Poyraz Alp, Mamelukes)
+    if (def.projectileType && def.projectileType !== 'none') {
+      const maxRange = Math.max(5.5, resolved.range * 1.2);
+      let tx = aimTileX;
+      let ty = aimTileY;
+      let lockId: number | null = null;
+      let isBldg = false;
+      let targetVx = 0;
+      let targetVy = 0;
+
+      if (targetKind === 'unit' && targetEntityId !== null) {
+        const tu = engine.units.get(targetEntityId);
+        if (tu && tu.hp > 0 && tu.garrisonedInId === null && engine.getUnitTeam(tu) !== attackerPlayer.team) {
+          const d = Math.hypot(tu.x - attacker.x, tu.y - attacker.y);
+          if (d <= maxRange + 1.5) {
+            tx = tu.x;
+            ty = tu.y;
+            lockId = tu.id;
+            targetVx = tu.vx;
+            targetVy = tu.vy;
+          }
+        }
+      } else if (targetKind === 'building' && targetEntityId !== null) {
+        const tb = engine.buildings.get(targetEntityId);
+        if (tb && tb.hp > 0 && engine.players[tb.ownerId]?.team !== attackerPlayer.team) {
+          const d = engine.distToBuildingEdge(attacker.x, attacker.y, tb);
+          if (d <= maxRange + 1.5) {
+            lockId = tb.id;
+            isBldg = true;
+          }
+        }
+      }
+
+      // Clamp free-aim shots to weapon's maximum effective range along aim direction
+      const shotDx = tx - attacker.x;
+      const shotDy = ty - attacker.y;
+      const shotDist = Math.hypot(shotDx, shotDy);
+      if (shotDist < 0.6) {
+        tx = attacker.x + Math.cos(facing) * Math.min(8, maxRange);
+        ty = attacker.y + Math.sin(facing) * Math.min(8, maxRange);
+      } else if (shotDist > maxRange) {
+        tx = attacker.x + (shotDx / shotDist) * maxRange;
+        ty = attacker.y + (shotDy / shotDist) * maxRange;
+      }
+      tx = Math.max(0.5, Math.min(engine.mapWidth - 0.5, tx));
+      ty = Math.max(0.5, Math.min(engine.mapHeight - 0.5, ty));
+
+      attacker.attackCooldown = reload;
+      attacker.attackCount = (attacker.attackCount ?? 0) + 1;
+
+      if (attacker.type === HERO) {
+        // Poyraz Alp iconic 3-arrow fan volley straight along player's crosshair!
+        const across = facing + Math.PI / 2;
+        for (const side of [0, -0.55, 0.55]) {
+          this.spawnUnitProjectile(
+            engine,
+            attacker,
+            attackerPlayer,
+            Math.max(0.5, Math.min(engine.mapWidth - 0.5, tx + Math.cos(across) * side)),
+            Math.max(0.5, Math.min(engine.mapHeight - 0.5, ty + Math.sin(across) * side)),
+            side === 0 ? lockId : null,
+            side === 0 ? targetVx : 0,
+            side === 0 ? targetVy : 0,
+            resolved.attack + attVet.attackBonus,
+            resolved.attackType,
+            bonusDmg,
+            attackerElev,
+            isBldg,
+            1,
+            true,
+          );
+        }
+      } else {
+        this.spawnUnitProjectile(
+          engine,
+          attacker,
+          attackerPlayer,
+          tx,
+          ty,
+          lockId,
+          targetVx,
+          targetVy,
+          resolved.attack + attVet.attackBonus,
+          resolved.attackType,
+          bonusDmg,
+          attackerElev,
+          isBldg,
+          1,
+          true,
+        );
+      }
+      return {
+        fired: true,
+        kind: 'ranged',
+        hit: lockId !== null,
+        killed: false,
+        damage: resolved.attack + attVet.attackBonus,
+        cooldown: reload,
+        targetId: lockId,
+      };
+    }
+
+    // 3. Melee units (Swordsmen, Pikemen, Halberdiers, Knights, Cavaliers, Camels, Tokatçı, Villagers)
+    attacker.attackCooldown = attacker.type === 'tokatci' ? slapRecovery(reload) : reload;
+    attacker.attackCount = (attacker.attackCount ?? 0) + 1;
+    const reach = Math.max(1.55, resolved.range + 0.65);
+
+    const strikeBuilding = (targetBldg: BuildingEntity) => {
+      const bStats = resolveBuildingStats(engine.players[targetBldg.ownerId], targetBldg.type);
+      const armor = resolved.attackType === 'melee' ? bStats.meleeArmor : bStats.pierceArmor;
+      const bCx = targetBldg.tileX + targetBldg.size * 0.5;
+      const bCy = targetBldg.tileY + targetBldg.sizeY * 0.5;
+      const dmg = calculateDamage(
+        resolved.attack + attVet.attackBonus,
+        armor,
+        bonusDmg,
+        BUILDINGS[targetBldg.type].armorClasses,
+        attackerElev,
+        engine.getElevationAt(bCx, bCy),
+      );
+      this.applyDamageToBuilding(engine, targetBldg, dmg, attacker.ownerId);
+      engine.emitSound('sword_hit', bCx, bCy, 0.5);
+      engine.addEffect('hit_spark', attacker.x + Math.cos(facing) * 0.8, attacker.y + Math.sin(facing) * 0.8, '#fef08a', undefined, 8);
+      return {
+        fired: true,
+        kind: 'melee' as const,
+        hit: true,
+        killed: !engine.buildings.has(targetBldg.id) || targetBldg.hp <= 0,
+        damage: dmg,
+        cooldown: attacker.attackCooldown,
+        targetId: targetBldg.id,
+      };
+    };
+
+    // If the player explicitly aimed directly at a hostile building within melee reach, strike it!
+    if (targetKind === 'building' && targetEntityId !== null) {
+      const b = engine.buildings.get(targetEntityId);
+      if (b && b.hp > 0 && engine.players[b.ownerId]?.team !== attackerPlayer.team && engine.distToBuildingEdge(attacker.x, attacker.y, b) <= reach + 0.5) {
+        return strikeBuilding(b);
+      }
+    }
+
+    // Find best hostile unit inside forward strike cone (preferring explicitly aimed target)
+    let defender: UnitEntity | null = null;
+    if (targetKind === 'unit' && targetEntityId !== null) {
+      const cand = engine.units.get(targetEntityId);
+      if (cand && cand.hp > 0 && cand.garrisonedInId === null && engine.getUnitTeam(cand) !== attackerPlayer.team) {
+        if (Math.hypot(cand.x - attacker.x, cand.y - attacker.y) <= reach + 0.45) {
+          defender = cand;
+        }
+      }
+    }
+    if (!defender) {
+      let bestScore = Infinity;
+      engine.forEachUnitInRadius(attacker.x, attacker.y, reach + 0.35, (u) => {
+        if (u.id === attacker.id || u.hp <= 0 || u.garrisonedInId !== null) return;
+        if (engine.getUnitTeam(u) === attackerPlayer.team) return;
+        const dx = u.x - attacker.x;
+        const dy = u.y - attacker.y;
+        const d = Math.hypot(dx, dy);
+        if (d > reach) return;
+        const align = d > 0.15 ? Math.cos(Math.atan2(dy, dx) - facing) : 1;
+        if (align < 0.25 && d > 0.9) return;
+        const score = d - align * 0.6;
+        if (score < bestScore) {
+          bestScore = score;
+          defender = u;
+        }
+      });
+    }
+
+    if (defender) {
+      const defFactionId = defender.npc ? defender.npc.factionId : defender.ownerId;
+      const defStats = engine.getResolvedUnitStats(defFactionId, defender.type);
+      const defVet = getVeterancyInfo(defender.kills);
+      const armor = (resolved.attackType === 'melee' ? defStats.meleeArmor : defStats.pierceArmor) + defVet.armorBonus;
+      const defenderElev = engine.getElevationAt(defender.x, defender.y);
+      const dmg = calculateDamage(
+        resolved.attack + attVet.attackBonus,
+        armor,
+        bonusDmg,
+        UNITS[defender.type].armorClasses,
+        attackerElev,
+        defenderElev,
+      );
+      const dir = resolveDirectionalCombat(attacker.x, attacker.y, defender, dmg, resolved.attackType, engine.tick, false);
+      const wasAlive = defender.hp > 0;
+      this.applyDamageToUnit(engine, defender, dir.damage, attacker.ownerId, attacker.id);
+      if (attacker.type === 'tokatci') {
+        slapImpact(engine, attacker, defender);
+      } else {
+        engine.emitSound('sword_hit', defender.x, defender.y, 0.55);
+        engine.addEffect('melee_slash', defender.x, defender.y, '#fef08a', undefined, 10, { angle: facing });
+        engine.addEffect('hit_spark', defender.x, defender.y, '#fca5a5', undefined, 8);
+      }
+      return {
+        fired: true,
+        kind: 'melee',
+        hit: true,
+        killed: wasAlive && (!engine.units.has(defender.id) || defender.hp <= 0),
+        damage: dir.damage,
+        cooldown: attacker.attackCooldown,
+        targetId: defender.id,
+      };
+    }
+
+    // Fallback: check any hostile building in melee reach
+    for (const b of engine.buildings.values()) {
+      if (b.hp <= 0 || engine.players[b.ownerId]?.team === attackerPlayer.team) continue;
+      if (engine.distToBuildingEdge(attacker.x, attacker.y, b) <= reach + 0.25) {
+        return strikeBuilding(b);
+      }
+    }
+
+    // Swing at open air (still plays slash animation & swoosh feel)
+    engine.emitSound('sword_hit', attacker.x, attacker.y, 0.22);
+    return {
+      fired: true,
+      kind: 'melee',
+      hit: false,
+      killed: false,
+      damage: 0,
+      cooldown: attacker.attackCooldown,
+      targetId: null,
+    };
   }
 }

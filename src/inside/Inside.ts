@@ -1,8 +1,10 @@
 // The close-up 3D view: seamlessly spans the continuous 3D Anatolian city streets (FPS / 3rd-person)
-// and every enterable interior room & yard, with WASD/Arrow movement, mouse look, and wheel zoom.
+// and every enterable interior room & yard, with WASD/Arrow movement, mouse look, wheel zoom,
+// and direct FPS soldier aiming & combat.
 import type { IGameEngine } from '../core/contracts';
 import type { UnitEntity } from '../core/types';
 import type { PlaceKind, TownPlace } from '../town/Places';
+import { METRES_PER_TILE } from '../town/Town';
 import type { DaylightMode } from '../sim/DayCycle';
 import { Stage, type Light } from './Stage';
 import { Wardrobe } from './People';
@@ -13,12 +15,13 @@ import { lifeHour } from './Clock';
 import { CHILD_WELCOME, ELDER_WELCOME, GUEST_WELCOME, WELCOME } from './Talk';
 import { Television } from './Tv';
 import { Murmur } from './Murmur';
-import { clamp, dice, lerp, norm, smooth, turn, type V3 } from './math';
+import { clamp, cross, dice, lerp, norm, smooth, sub, turn, type V3 } from './math';
 import type { Act, Moment2 } from './Scenes';
 import { pick as choose } from './Folk';
 import { TownStage, computeTownAtmosphere } from './TownStage';
-import { CityLive, districtName } from './CityLive';
-import { tileToCity, type CityDoor } from './cityMath';
+import { CityLive, districtName, type NearbyCityPerson } from './CityLive';
+import { buildingCityAnchor, tileToCity, type CityDoor } from './cityMath';
+import { buildViewmodelTransform, type CombatMeshId } from './CombatRenderer';
 
 import { graphics } from '../render/GraphicsSettings';
 import { Street } from './Street';
@@ -42,11 +45,33 @@ export interface InsideHooks {
   volume(): number;
 }
 type Target =
-  | { kind: 'person'; a: Actor; at: V3; label: string; unitId?: number; friendlyVillager?: boolean; hostile?: boolean }
+  | {
+      kind: 'person';
+      a: Actor;
+      at: V3;
+      label: string;
+      unitId?: number;
+      friendlyVillager?: boolean;
+      friendlyControllable?: boolean;
+      hostile?: boolean;
+    }
   | { kind: 'seat'; s: Seat; at: V3; label: string }
   | { kind: 'stand'; s: Stand; at: V3; label: string }
   | { kind: 'floor'; at: V3; label: string }
   | { kind: 'door'; at: V3; label: string; cityDoor?: CityDoor };
+
+interface AimHit {
+  x: number;
+  y: number;
+  z: number;
+  dist: number;
+  targetId: number | null;
+  targetKind: 'unit' | 'building' | 'ground';
+  label: string;
+  hp: number;
+  maxHp: number;
+  isHostile: boolean;
+}
 
 const BASE = './assets/inside';
 const WALLS: V3[] = [[1, 1, 1], [0.9, 0.99, 0.93], [1.02, 0.93, 0.84], [0.88, 0.94, 1.03], [1.02, 0.9, 0.86], [0.97, 0.97, 0.88]];
@@ -60,6 +85,8 @@ const DOOR_ACTION: Record<PlaceKind, string> = {
   firin: 'Fırına gir', manav: 'Manava gir', bahce: 'Çay Bahçesine otur',
   pazar: 'Pazar tezgâhlarına bak', saha: 'Basketbol oyna', halisaha: 'Halı Saha maçına katıl',
 };
+const HINT_VILLAGER = 'WASD / Oklar: Yürü · Shift: Koş · Fare: Bak · Tekerlek: 1. Şahıs / Harita · E: Etkileş · Tab: Asker · F: Kamera · G: Yardım Çağır';
+const HINT_SOLDIER = 'WASD: Hareket · Sol Tık / Boşluk: Ateş / Vur · Sağ Tık / Q: Nişan (ADS) · Tab: Asker Değiştir · F: 1./3. Şahıs · G: Birlik Çağır';
 
 /** Ali'nin, Turgut'un, Hüseyin'in. */
 export const ofName = (n: string): string => {
@@ -84,6 +111,8 @@ export class InsideView {
   private readonly score = document.createElement('div');
   private readonly note = document.createElement('div');
   private readonly reticle = document.createElement('div');
+  private readonly hitMark = document.createElement('div');
+  private readonly aimInfo = document.createElement('div');
   private readonly prompt = document.createElement('div');
   private readonly hint = document.createElement('div');
 
@@ -133,6 +162,14 @@ export class InsideView {
   private doorPushTime = 0;
   private cityDistrict = '';
   private handledDeath = false;
+
+  // Direct soldier FPS firing & ADS state
+  private firing = false;
+  private ads = false;
+  private adsBlend = 0;
+  private recoilPitch = 0;
+  private lastAimInfoText = '';
+
   /** Where each worker was when the player last looked away. */
   private readonly left = new Map<number, { place: string; spot: string | null; act: Act; x: number; y: number }>();
 
@@ -172,10 +209,20 @@ export class InsideView {
     this.score.style.display = 'none';
     this.note.className = 'inside-note';
     this.note.setAttribute('role', 'status');
+
+    // Reticle with 4 tactical crosshair ticks + center dot
     this.reticle.className = 'inside-reticle';
+    for (const cls of ['t', 'b', 'l', 'r', 'dot']) {
+      const s = document.createElement('i');
+      s.className = `ret-${cls}`;
+      this.reticle.append(s);
+    }
+    this.hitMark.className = 'inside-hitmark';
+    this.aimInfo.className = 'inside-aim-info';
+
     this.prompt.className = 'inside-prompt';
     this.hint.className = 'inside-hint';
-    this.hint.textContent = 'WASD / Oklar: Yürü · Shift: Koş · Fare: Bak · Tekerlek: 1. Şahıs / Harita · E: Etkileş · F: Kamera · G: Yardım Çağır';
+    this.hint.textContent = HINT_VILLAGER;
 
     const dock = document.createElement('div');
     dock.className = 'inside-dock';
@@ -191,6 +238,8 @@ export class InsideView {
       this.bubbles,
       this.hitOverlay,
       this.reticle,
+      this.hitMark,
+      this.aimInfo,
       this.score,
       this.note,
       this.title,
@@ -205,15 +254,30 @@ export class InsideView {
     const c = this.canvas;
     document.addEventListener('pointerlockchange', () => {
       this.locked = document.pointerLockElement === this.canvas;
-      this.reticle.classList.toggle('on', this.locked && this.isOpen);
+      if (!this.locked) {
+        this.firing = false;
+        this.ads = false;
+      }
       this.barState = '';
     });
 
     c.addEventListener('pointerdown', (e) => {
       if (this.locked) {
+        if (this.mode === 'city' && this.city?.isSoldier && !this.city.myDead) {
+          if (e.button === 0) {
+            this.firing = true;
+            this.fireSoldierAt(0.5, 0.5);
+          } else if (e.button === 2) {
+            this.ads = true;
+          }
+          return;
+        }
         if (e.button === 0) this.interactPrimary();
         else if (e.button === 2) this.unlockPointer();
         return;
+      }
+      if (this.mode === 'city' && this.city?.isSoldier && !this.city.myDead && e.button === 2 && this.isFirstPerson) {
+        this.ads = true;
       }
       this.drag = { x: e.clientX, y: e.clientY, moved: false, id: e.pointerId, btn: e.button };
       c.setPointerCapture(e.pointerId);
@@ -222,10 +286,11 @@ export class InsideView {
     c.addEventListener('pointermove', (e) => {
       if (this.locked) {
         this.drift = null;
-        this.yaw -= e.movementX * 0.0024;
+        const sens = lerp(1.0, 0.58, this.adsBlend);
+        this.yaw -= e.movementX * 0.0024 * sens;
         const minP = this.isFirstPerson ? -1.05 : -0.32;
         const maxP = this.isFirstPerson ? 1.15 : 1.28;
-        this.pitch = clamp(this.pitch + e.movementY * 0.0021, minP, maxP);
+        this.pitch = clamp(this.pitch + e.movementY * 0.0021 * sens, minP, maxP);
         return;
       }
       const r = c.getBoundingClientRect();
@@ -240,13 +305,16 @@ export class InsideView {
       d.x = e.clientX;
       d.y = e.clientY;
       if (this.street) { this.pov.look(dx, dy); return; }
-      this.yaw -= dx * 0.0056;
+      const sens = lerp(1.0, 0.62, this.adsBlend);
+      this.yaw -= dx * 0.0056 * sens;
       const minP = this.isFirstPerson ? -1.05 : -0.32;
       const maxP = this.isFirstPerson ? 1.15 : 1.28;
-      this.pitch = clamp(this.pitch + dy * 0.0044, minP, maxP);
+      this.pitch = clamp(this.pitch + dy * 0.0044 * sens, minP, maxP);
     });
 
     const up = (e: PointerEvent) => {
+      if (e.button === 0) this.firing = false;
+      if (e.button === 2) this.ads = false;
       const d = this.drag;
       this.drag = null;
       if (this.mode !== 'street' && d && !d.moved && e.type === 'pointerup' && d.btn === 0) this.click(e);
@@ -298,8 +366,21 @@ export class InsideView {
     );
 
     window.addEventListener('keydown', this.onKey, true);
-    window.addEventListener('keyup', (e) => { this.keys.delete(e.code); }, true);
-    window.addEventListener('blur', () => { this.keys.clear(); this.drag = null; });
+    window.addEventListener(
+      'keyup',
+      (e) => {
+        this.keys.delete(e.code);
+        if (e.code === 'Space') this.firing = false;
+        if (e.code === 'KeyQ') this.ads = false;
+      },
+      true,
+    );
+    window.addEventListener('blur', () => {
+      this.keys.clear();
+      this.drag = null;
+      this.firing = false;
+      this.ads = false;
+    });
   }
 
   get isFirstPerson(): boolean {
@@ -378,6 +459,25 @@ export class InsideView {
       this.toggleFirstPerson();
       return;
     }
+    if (e.code === 'Space' && this.mode === 'city' && this.city && !this.city.myDead) {
+      if (this.city.isSoldier) {
+        this.firing = true;
+        this.fireSoldierAt(0.5, 0.5);
+      } else {
+        this.city.selfDefend();
+      }
+      return;
+    }
+    if (e.code === 'KeyQ' && this.mode === 'city' && this.city?.isSoldier && !this.city.myDead) {
+      this.ads = true;
+      return;
+    }
+    if (e.code === 'Tab' && this.mode === 'city' && this.city) {
+      if (this.city.cycleFriendlyUnit(true)) {
+        this.onUnitSwitched();
+      }
+      return;
+    }
     if (e.code === 'KeyE') {
       this.interactPrimary();
       return;
@@ -388,20 +488,15 @@ export class InsideView {
     }
     if (e.code === 'KeyR' && this.mode === 'city' && this.city) {
       if (this.city.myDead) {
-        if (this.city.switchToNearestAliveVillager()) {
-          this.unitId = this.city.unitId;
-          this.handledDeath = false;
-          this.heading();
-          this.barState = '';
+        if (this.city.switchToNearestAliveFriendly(this.city.isSoldier)) {
+          this.onUnitSwitched();
         }
         return;
       }
-      const near = this.city.nearestPerson(this.yaw, 4.2);
-      if (near?.isFriendlyVillager) {
-        this.unitId = near.unitId;
+      const near = this.city.nearestPerson(this.yaw, 4.8);
+      if (near?.isFriendlyControllable) {
         this.city.bindUnit(near.unitId, true);
-        this.heading();
-        this.barState = '';
+        this.onUnitSwitched();
       }
     }
   };
@@ -415,6 +510,22 @@ export class InsideView {
     // A worker can arrive before preloading finishes. Share that request.
     this.wardrobe = await (this.loadingPeople ??= Wardrobe.load(gl, `${BASE}/people.bin.gz`)
       .catch(e => { this.loadingPeople = undefined; throw e; }));
+  }
+
+  private onUnitSwitched(): void {
+    const city = this.city;
+    if (!city) return;
+    this.unitId = city.unitId;
+    this.yaw = city.me.yaw;
+    this.handledDeath = false;
+    this.firing = false;
+    this.ads = false;
+    this.adsBlend = 0;
+    this.recoilPitch = 0;
+    this.hint.textContent = city.isSoldier ? HINT_SOLDIER : HINT_VILLAGER;
+    this.heading();
+    this.barState = '';
+    this.hpState = '';
   }
 
   private async tools(): Promise<void> {
@@ -491,7 +602,7 @@ export class InsideView {
     tileX: number,
     tileY: number,
     unitId: number | null,
-    opts: { fromIso?: boolean; yaw?: number; keepCamera?: boolean } = {},
+    opts: { fromIso?: boolean; yaw?: number; keepCamera?: boolean; firstPerson?: boolean } = {},
   ): Promise<boolean> {
     if (!engine.config.townOrigin) return false;
     if (this.isOpen && !this.switching) return false;
@@ -509,6 +620,10 @@ export class InsideView {
     this.live = null;
     this.place?.dispose();
     this.place = null;
+    this.firing = false;
+    this.ads = false;
+    this.adsBlend = 0;
+    this.recoilPitch = 0;
     this.clearOverlays();
 
     this.root.classList.add('on');
@@ -529,18 +644,26 @@ export class InsideView {
       const startTileX = useUnitPos ? u!.x : tileX;
       const startTileY = useUnitPos ? u!.y : tileY;
       const [sx, sy] = tileToCity(startTileX, startTileY, origin);
-      const startYaw = opts.yaw ?? (opts.fromIso ? -Math.PI * 0.75 : 0);
+      const startYaw = opts.yaw ?? (useUnitPos && u && u.type !== 'villager' && Number.isFinite(u.facing) ? u.facing : opts.fromIso ? -Math.PI * 0.75 : 0);
 
       this.city = new CityLive(ts, this.stage!, this.wardrobe!, engine, origin, sx, sy, startYaw, u ? u.id : null);
       this.unitId = this.city.unitId;
       this.clock = engine.tick / 20;
       this.opened = engine.tick;
       this.note.textContent = '';
+      this.hint.textContent = this.city.isSoldier ? HINT_SOLDIER : HINT_VILLAGER;
 
       if (opts.keepCamera) {
         this.yaw = startYaw;
         this.pitch = this.wantDist === 0 ? 0.06 : 0.22;
         this.dist = this.wantDist;
+        this.drift = null;
+      } else if (this.city.isSoldier || opts.firstPerson) {
+        // Swoop directly into 1st-person FPS eyes with 3D weapon & crosshair ready!
+        this.yaw = this.city.me.yaw;
+        this.pitch = 0.04;
+        this.dist = opts.fromIso ? 4.2 : 0;
+        this.wantDist = 0;
         this.drift = null;
       } else if (opts.fromIso) {
         // Match the RTS isometric view angle initially, then smoothly swoop down behind the worker!
@@ -557,7 +680,7 @@ export class InsideView {
       }
 
       const me = this.city.me;
-      this.at = [me.x, me.y, me.z + 1.35];
+      this.at = [me.x, me.y, me.z + this.city.meEyeHeight * 0.85];
       this.cityDistrict = districtName(me.x, me.y);
       this.heading();
       this.murmur.start(this.hooks.volume() * 0.55);
@@ -682,6 +805,11 @@ export class InsideView {
     this.hpBox.replaceChildren();
     this.hpState = '';
     this.handledDeath = false;
+    this.reticle.classList.remove('on', 'combat', 'ads');
+    this.hitMark.style.opacity = '0';
+    this.aimInfo.textContent = '';
+    this.aimInfo.classList.remove('on', 'hostile', 'ally');
+    this.lastAimInfoText = '';
     this.prompt.textContent = '';
     this.prompt.classList.remove('on');
     this.tip.style.opacity = '0';
@@ -710,9 +838,15 @@ export class InsideView {
 
   private heading(): void {
     if (this.mode === 'city') {
-      const me = this.city?.me;
+      const city = this.city;
+      const me = city?.me;
       const who = this.cityDistrict || 'Anadolu İlçesi';
-      const sub = this.unitId !== null && me ? ` · ${me.who.name}` : '';
+      const sub =
+        city && this.unitId !== null && me
+          ? city.isSoldier
+            ? ` · ${city.meSpec.displayName}`
+            : ` · ${me.who.name}`
+          : '';
       this.title.replaceChildren(
         Object.assign(document.createElement('b'), { textContent: who }),
         Object.assign(document.createElement('span'), { className: 'inside-hour' }),
@@ -731,10 +865,11 @@ export class InsideView {
 
   // ------------------------------------------------------------------ Seamless City <-> Place transitions
   private async enterPlaceFromCity(door: CityDoor): Promise<void> {
-    if (this.switching || !this.engine || !this.city) return;
+    if (this.switching || !this.engine || !this.city || this.city.isSoldier) return;
     this.switching = true;
     const engine = this.engine;
     const uid = this.city.unitId;
+    this.city.releaseControl();
     if (uid !== null) {
       this.hooks.onEntered?.(door.place, uid);
     }
@@ -1024,6 +1159,8 @@ export class InsideView {
   close(gone = false, fromZoomOut = false): void {
     if (!this.isOpen || this.closing) return;
     this.closing = true;
+    this.firing = false;
+    this.ads = false;
     this.unlockPointer();
     let closedAt: ClosedLocation | undefined;
     if (this.street) {
@@ -1032,6 +1169,7 @@ export class InsideView {
     } else if (this.mode === 'city' && this.city) {
       const [tileX, tileY] = this.city.workerTile();
       closedAt = { tileX, tileY, unitId: this.city.unitId, fromZoomOut };
+      this.city.releaseControl();
     } else if (this.town) {
       closedAt = { tileX: this.town.cx, tileY: this.town.cy, unitId: this.unitId, fromZoomOut };
     }
@@ -1062,7 +1200,6 @@ export class InsideView {
       this.place?.dispose();
       this.place = null;
       this.root.classList.remove('on');
-      this.reticle.classList.remove('on');
       this.clearOverlays();
       this.hooks.onClosed(closedAt);
     }, fromZoomOut ? 170 : 260);
@@ -1200,15 +1337,33 @@ export class InsideView {
 
       const { mx, my, sprint } = this.moveInput();
       if (mx || my) this.drift = null;
-      city.drive(mx, my, sprint, Math.min(0.08, dt));
+      city.drive(mx, my, sprint && !this.ads, Math.min(0.08, dt), city.isSoldier ? this.yaw : undefined);
     }
 
     this.cameraCity(dt);
+    if (!this.closing && !this.switching && !paused && this.firing && city.isSoldier && !city.myDead && city.meCooldown <= 0.001) {
+      this.fireSoldierAt(0.5, 0.5);
+    }
     const atmo = computeTownAtmosphere(sky.hour, sky.night);
     city.update(this.clock, Math.max(1e-4, step), atmo, this.isFirstPerson);
-    ts.draw({ eye: this.eye, at: this.at, fov: this.cityFov, firstPerson: this.isFirstPerson,
-      viewer: this.isFirstPerson && !city.myDead ? city.me.body : undefined },
-      atmo, this.clock, engine, city.origin, city.traffic, this.enhance);
+    if (this.isFirstPerson && !city.myDead) {
+      this.pushFirstPersonViewmodel(city);
+    }
+    ts.draw(
+      {
+        eye: this.eye,
+        at: this.at,
+        fov: this.cityFov,
+        firstPerson: this.isFirstPerson,
+        viewer: this.isFirstPerson && !city.myDead ? city.me.body : undefined,
+      },
+      atmo,
+      this.clock,
+      engine,
+      city.origin,
+      city.traffic,
+      this.enhance,
+    );
     this.overlayCity(city);
     this.murmur.update(paused ? 0 : 1.4);
   }
@@ -1260,7 +1415,7 @@ export class InsideView {
 
   private readonly fov = 0.74;
   private get cityFov(): number {
-    return this.isFirstPerson ? 0.96 : 0.80;
+    return this.isFirstPerson ? lerp(0.96, 0.56, this.adsBlend) : lerp(0.80, 0.58, this.adsBlend);
   }
 
   /** Coarser pictures on slow machines. */
@@ -1323,6 +1478,10 @@ export class InsideView {
 
   private cameraCity(dt: number): void {
     const city = this.city!, ts = this.townStage!, me = city.me;
+    const wantAds = this.ads && city.isSoldier && !city.myDead ? 1 : 0;
+    this.adsBlend += (wantAds - this.adsBlend) * (1 - Math.exp(-dt * 12));
+    this.recoilPitch = Math.max(0, this.recoilPitch - dt * 2.4);
+
     if (this.drift) {
       const q = 1 - Math.exp(-dt * 4.0);
       const da = turn(this.yaw, this.drift.yaw);
@@ -1332,6 +1491,8 @@ export class InsideView {
     }
     if (city.myDead && !this.handledDeath) {
       this.handledDeath = true;
+      this.firing = false;
+      this.ads = false;
       this.unlockPointer();
       if (this.wantDist < 3.6) this.wantDist = 4.5;
       this.pitch = Math.max(this.pitch, 0.36);
@@ -1345,29 +1506,328 @@ export class InsideView {
     const shX = shake > 0.01 ? Math.sin(this.clock * 43) * shake * 0.14 : 0;
     const shY = shake > 0.01 ? Math.cos(this.clock * 51) * shake * 0.14 : 0;
     const shZ = shake > 0.01 ? Math.sin(this.clock * 67) * shake * 0.10 : 0;
+    const effPitch = clamp(this.pitch - this.recoilPitch, -1.12, 1.15);
 
     if (this.isFirstPerson && !city.myDead) {
-      const eyeH = me.height;
-      const bob = this.cameraMotion && me.motion === 'walk' ? Math.sin(me.mt * 8.5) * 0.032 : 0;
-      const ex = me.x + Math.cos(this.yaw) * 0.08 + shX;
-      const ey = me.y + Math.sin(this.yaw) * 0.08 + shY;
+      const eyeH = city.meEyeHeight;
+      const moveAmt = clamp(city.meMoveSpeed / 4.2, 0, 1) * lerp(1, 0.3, this.adsBlend);
+      const bob = this.cameraMotion && moveAmt > 0.05 ? Math.sin(this.clock * (city.isMounted ? 7.0 : 8.5)) * (city.isMounted ? 0.045 : 0.03) * moveAmt : 0;
+      const ex = me.x + Math.cos(this.yaw) * (city.isMounted ? 0.18 : 0.08) + shX;
+      const ey = me.y + Math.sin(this.yaw) * (city.isMounted ? 0.18 : 0.08) + shY;
       const ez = me.z + eyeH + bob + shZ;
       this.eye = [ex, ey, ez];
-      const cp = Math.cos(this.pitch);
-      this.at = [ex + Math.cos(this.yaw) * cp * 4, ey + Math.sin(this.yaw) * cp * 4, ez - Math.sin(this.pitch) * 4];
+      const cp = Math.cos(effPitch);
+      this.at = [ex + Math.cos(this.yaw) * cp * 4, ey + Math.sin(this.yaw) * cp * 4, ez - Math.sin(effPitch) * 4];
       return;
     }
 
     const k = 1 - Math.exp(-dt * 9.5);
-    const target: V3 = [me.x, me.y, me.z + (city.myDead ? 0.45 : me.height * 0.82)];
+    // Slight over-the-shoulder right offset when aiming in 3rd-person as a soldier
+    const shoulder = city.isSoldier && !city.myDead ? lerp(0.32, 0.55, this.adsBlend) : 0;
+    const rx = Math.sin(this.yaw) * shoulder;
+    const ry = -Math.cos(this.yaw) * shoulder;
+    const target: V3 = [
+      me.x + rx,
+      me.y + ry,
+      me.z + (city.myDead ? 0.45 : city.meEyeHeight * 0.85),
+    ];
     for (let i = 0; i < 3; i++) this.at[i] += (target[i] - this.at[i]) * k;
-    const cp = Math.cos(this.pitch);
+    const cp = Math.cos(effPitch);
     const rawEye: V3 = [
       this.at[0] - Math.cos(this.yaw) * cp * this.dist + shX,
       this.at[1] - Math.sin(this.yaw) * cp * this.dist + shY,
-      this.at[2] + Math.sin(this.pitch) * this.dist + shZ,
+      this.at[2] + Math.sin(effPitch) * this.dist + shZ,
     ];
     this.eye = ts.collider.clampCameraArm(this.at, rawEye, city.engine, city.origin);
+  }
+
+  /** Renders the soldier's 3D weapon & offhand shield in 1st-person camera space with walk bob, ADS sights, recoil, and slash sweep! */
+  private pushFirstPersonViewmodel(city: CityLive): void {
+    const ts = this.townStage;
+    if (!ts) return;
+    const spec = city.meSpec;
+    const weaponR: CombatMeshId | 'none' =
+      spec.weaponR !== 'none' ? spec.weaponR : !city.isSoldier && city.meAttackAge < 0.72 ? 'pickaxe' : 'none';
+    const weaponL = spec.weaponL;
+    if (weaponR === 'none' && weaponL === 'none') return;
+
+    const camF = norm(sub(this.at, this.eye));
+    let camR = cross(camF, [0, 0, 1]);
+    if (Math.hypot(camR[0], camR[1], camR[2]) < 1e-4) camR = cross(camF, [1, 0, 0]);
+    camR = norm(camR);
+    const camU = cross(camR, camF);
+
+    const ads = this.adsBlend;
+    const rec = city.recoil;
+    const moveAmt = clamp(city.meMoveSpeed / 4.2, 0, 1) * lerp(1, 0.25, ads);
+    const bobPh = this.clock * (city.isMounted ? 7.0 : 8.5);
+    const bobR = Math.sin(bobPh) * 0.016 * moveAmt;
+    const bobU = Math.abs(Math.cos(bobPh)) * 0.018 * moveAmt;
+
+    const activeAtkDur = Math.min(0.62, Math.max(0.28, city.meReloadDur * 0.78));
+    const atkT = city.meAttackAge < activeAtkDur ? clamp(city.meAttackAge / activeAtkDur, 0, 1) : 1;
+    const swing = atkT < 1 ? Math.sin(atkT * Math.PI) : 0;
+    const items = ts.combat.items;
+    const team = city.meTeamColor;
+
+    // 1. Right-hand weapon (firearm, crossbow, javelin, sword, spear, halberd, staff, pickaxe)
+    if (weaponR === 'rifle' || weaponR === 'mg' || weaponR === 'hand_cannon' || weaponR === 'crossbow') {
+      const isMg = weaponR === 'mg';
+      const fwd = lerp(0.42, 0.34, ads) - rec * (isMg ? 0.055 : 0.078);
+      const right = lerp(isMg ? 0.24 : 0.21, 0.012, ads) + bobR;
+      const up = lerp(isMg ? -0.24 : -0.21, weaponR === 'crossbow' ? -0.12 : -0.142, ads) - bobU + rec * 0.012;
+      const pitch = lerp(0.02, 0, ads) + rec * (isMg ? 0.08 : 0.14);
+      const yaw = lerp(0.03, 0, ads);
+      const scale = isMg ? 0.70 : 0.78;
+      items.push({
+        mesh: weaponR,
+        model: buildViewmodelTransform(this.eye, camF, camR, camU, fwd, right, up, pitch, yaw, 0, scale),
+        teamColor: team,
+        castShadow: false,
+      });
+    } else if (weaponR === 'javelin') {
+      const fwd = lerp(0.32, 0.26, ads) + swing * 0.38 - rec * 0.06;
+      const right = lerp(0.24, 0.14, ads) + bobR;
+      const up = lerp(-0.08, -0.05, ads) - bobU;
+      const pitch = -0.05 + swing * 0.16;
+      items.push({
+        mesh: 'javelin',
+        model: buildViewmodelTransform(this.eye, camF, camR, camU, fwd, right, up, pitch, 0.05, 0, 0.72),
+        teamColor: team,
+        castShadow: false,
+      });
+    } else if (weaponR !== 'none') {
+      const isPolearm = weaponR === 'spear' || weaponR === 'halberd';
+      const isHeavy = weaponR === 'greatsword' || weaponR === 'staff';
+      const scale = isPolearm || weaponR === 'staff' ? 0.54 : isHeavy ? 0.62 : 0.76;
+      if (isPolearm) {
+        // Polearm thrusts cleanly forward along crosshair
+        const fwd = 0.44 + swing * 0.44;
+        const right = 0.25 - swing * 0.08 + bobR;
+        const up = -0.34 - bobU;
+        const pitch = lerp(-0.48, -1.32, swing);
+        items.push({
+          mesh: weaponR,
+          model: buildViewmodelTransform(this.eye, camF, camR, camU, fwd, right, up, pitch, 0.12, -0.1, scale),
+          teamColor: team,
+          castShadow: false,
+        });
+      } else {
+        // Sword / Scimitar / Club / Staff / Pickaxe sweeps diagonally down-left across the screen!
+        const fwd = 0.48 + swing * 0.22;
+        const right = 0.26 - swing * 0.44 + bobR;
+        const up = -0.35 + Math.sin(atkT * Math.PI * 2) * (atkT < 1 ? 0.09 : 0) - bobU;
+        const pitch = -0.34 - swing * 1.12;
+        const yaw = 0.14 + swing * 0.82;
+        const roll = -0.16 + swing * 0.62;
+        items.push({
+          mesh: weaponR,
+          model: buildViewmodelTransform(this.eye, camF, camR, camU, fwd, right, up, pitch, yaw, roll, scale),
+          teamColor: team,
+          castShadow: false,
+        });
+      }
+    }
+
+    // 2. Left-hand Bow (+ notched 3D arrow!) OR Offhand Shield
+    if (weaponL === 'bow' || weaponL === 'longbow') {
+      const isLong = weaponL === 'longbow';
+      const fwd = lerp(0.50, 0.42, ads) - rec * 0.04;
+      const right = lerp(-0.18, -0.06, ads) + bobR * 0.8;
+      const up = lerp(-0.12, -0.08, ads) - bobU * 0.8;
+      const roll = lerp(0.24, 0.10, ads);
+      const scale = isLong ? 0.56 : 0.68;
+      items.push({
+        mesh: weaponL,
+        model: buildViewmodelTransform(this.eye, camF, camR, camU, fwd, right, up, 0, 0.04, roll, scale),
+        teamColor: team,
+        castShadow: false,
+      });
+      // Show notched 3D arrow whenever ready / drawing!
+      if (city.meCooldown <= city.meReloadDur * 0.65) {
+        const pull = lerp(0.06, 0.14, ads);
+        items.push({
+          mesh: 'arrow',
+          model: buildViewmodelTransform(this.eye, camF, camR, camU, fwd + 0.04 - pull, right + 0.04, up + 0.015, 0, 0.02, 0, 0.72),
+          teamColor: team,
+          castShadow: false,
+        });
+      }
+    } else if (weaponL !== 'none') {
+      // Offhand shield (round_shield / kite_shield / buckler) raised tighter on ADS guard!
+      const fwd = lerp(0.46, 0.42, ads);
+      const right = lerp(-0.35, -0.22, ads) - bobR * 0.6;
+      const up = lerp(-0.28, -0.16, ads) - bobU * 0.6;
+      const yaw = Math.PI * 0.5 - lerp(0.36, 0.15, ads);
+      items.push({
+        mesh: weaponL,
+        model: buildViewmodelTransform(this.eye, camF, camR, camU, fwd, right, up, 0.05, yaw, 0, 0.65),
+        teamColor: team,
+        castShadow: false,
+      });
+    }
+  }
+
+  /** Raycasts from the 3D FPS crosshair against hostile units, siege, buildings, and ground (or injured allies for Monk). */
+  private raycastAim(sx: number, sy: number): AimHit {
+    const city = this.city!;
+    const stage = this.stage!;
+    const o = this.eye;
+    const d = stage.ray({ eye: this.eye, at: this.at, fov: this.cityFov }, sx, sy);
+
+    let bestT = 132;
+    let bestHit: AimHit | null = null;
+
+    const hitCyl = (cx: number, cy: number, r: number, z0: number, z1: number): number => {
+      const a = d[0] * d[0] + d[1] * d[1];
+      const ox = o[0] - cx, oy = o[1] - cy;
+      const b = ox * d[0] + oy * d[1];
+      const c = ox * ox + oy * oy - r * r;
+      const q = b * b - a * c;
+      if (q < 0 || a < 1e-6) return Infinity;
+      const s = Math.sqrt(q);
+      for (const t of [(-b - s) / a, (-b + s) / a]) {
+        if (t > 0.35) {
+          const z = o[2] + d[2] * t;
+          if (z >= z0 && z <= z1) return t;
+        }
+      }
+      return Infinity;
+    };
+
+    const hitBox = (cx: number, cy: number, hx: number, hy: number, z0: number, z1: number): number => {
+      let tmin = 0.4, tmax = bestT;
+      const axes: Array<[number, number, number, number]> = [
+        [o[0], d[0], cx - hx, cx + hx],
+        [o[1], d[1], cy - hy, cy + hy],
+        [o[2], d[2], z0, z1],
+      ];
+      for (let i = 0; i < 3; i++) {
+        const [orig, dir, lo, hi] = axes[i];
+        if (Math.abs(dir) < 1e-6) {
+          if (orig < lo || orig > hi) return Infinity;
+        } else {
+          let t1 = (lo - orig) / dir;
+          let t2 = (hi - orig) / dir;
+          if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+          tmin = Math.max(tmin, t1);
+          tmax = Math.min(tmax, t2);
+          if (tmin > tmax) return Infinity;
+        }
+      }
+      return tmin;
+    };
+
+    // 1. Human & mounted units (generous hitbox so leading moving targets feels great!)
+    for (const n of city.npcs.values()) {
+      const wantHeal = city.meIsMonk && !n.isHostile && n.hp < n.maxHp;
+      if (!n.isHostile && !wantHeal) continue;
+      const r = n.spec.kind === 'mounted' ? 0.92 : 0.62;
+      const z1 = n.actor.z + (n.spec.kind === 'mounted' ? 2.75 : 2.05);
+      const t = hitCyl(n.actor.x, n.actor.y, r, n.actor.z - 0.1, z1);
+      if (t < bestT) {
+        bestT = t;
+        bestHit = {
+          x: n.actor.x,
+          y: n.actor.y,
+          z: n.actor.z + (n.spec.kind === 'mounted' ? 1.65 : 1.15),
+          dist: Math.hypot(n.actor.x - city.me.x, n.actor.y - city.me.y),
+          targetId: n.unitId,
+          targetKind: 'unit',
+          label: n.spec.displayName,
+          hp: n.hp,
+          maxHp: n.maxHp,
+          isHostile: n.isHostile,
+        };
+      }
+    }
+
+    // 2. Hostile siege engines
+    if (!city.meIsMonk) {
+      for (const s of city.sieges.values()) {
+        if (!s.isHostile) continue;
+        const t = hitCyl(s.x, s.y, 1.75, s.z - 0.1, s.z + 3.8);
+        if (t < bestT) {
+          bestT = t;
+          bestHit = {
+            x: s.x,
+            y: s.y,
+            z: s.z + 1.2,
+            dist: Math.hypot(s.x - city.me.x, s.y - city.me.y),
+            targetId: s.unitId,
+            targetKind: 'unit',
+            label: s.spec.displayName,
+            hp: s.hp,
+            maxHp: s.maxHp,
+            isHostile: true,
+          };
+        }
+      }
+
+      // 3. Hostile buildings
+      const humanTeam = city.engine.players[city.engine.humanPlayerId]?.team ?? 0;
+      for (const b of city.engine.buildings.values()) {
+        if (b.hp <= 0) continue;
+        const owner = city.engine.players[b.ownerId];
+        if (!owner || owner.team === humanTeam) continue;
+        const [bx, by] = buildingCityAnchor(b, city.origin);
+        if ((bx - city.me.x) ** 2 + (by - city.me.y) ** 2 > 130 * 130) continue;
+        const hx = Math.max(1.2, b.size * METRES_PER_TILE * 0.45);
+        const hy = Math.max(1.2, b.sizeY * METRES_PER_TILE * 0.45);
+        const t = hitBox(bx, by, hx, hy, city.me.z - 1, city.me.z + 6.5);
+        if (t < bestT) {
+          bestT = t;
+          bestHit = {
+            x: o[0] + d[0] * t,
+            y: o[1] + d[1] * t,
+            z: o[2] + d[2] * t,
+            dist: Math.hypot(bx - city.me.x, by - city.me.y),
+            targetId: b.id,
+            targetKind: 'building',
+            label: b.type.replace(/_/g, ' '),
+            hp: b.hp,
+            maxHp: b.maxHp,
+            isHostile: true,
+          };
+        }
+      }
+    }
+
+    if (bestHit) return bestHit;
+
+    // 4. Fallback: ground plane intersection along the crosshair ray
+    let gt = 60;
+    if (d[2] < -0.015) {
+      gt = clamp((city.me.z - o[2]) / d[2], 1.5, 115);
+    }
+    const gx = o[0] + d[0] * gt;
+    const gy = o[1] + d[1] * gt;
+    return {
+      x: gx,
+      y: gy,
+      z: city.me.z,
+      dist: Math.hypot(gx - city.me.x, gy - city.me.y),
+      targetId: null,
+      targetKind: 'ground',
+      label: '',
+      hp: 0,
+      maxHp: 0,
+      isHostile: false,
+    };
+  }
+
+  /** Fires / swings / heals directly at screen coordinate (sx, sy) along the 3D aim ray. */
+  private fireSoldierAt(sx: number, sy: number): void {
+    const city = this.city;
+    if (!city || city.myDead || !city.isSoldier || !this.stage) return;
+    const hit = this.raycastAim(sx, sy);
+    const aimYaw = Math.atan2(hit.y - city.me.y, hit.x - city.me.x);
+    const res = city.fireDirect(hit.x, hit.y, hit.z, hit.targetId, hit.targetKind, aimYaw);
+    if (res.fired && res.kind === 'ranged') {
+      const w = city.meSpec.weaponR;
+      const kick = w === 'hand_cannon' ? 0.045 : w === 'rifle' ? 0.026 : w === 'mg' ? 0.015 : 0.01;
+      this.recoilPitch = Math.min(0.14, this.recoilPitch + kick * lerp(1, 0.55, this.adsBlend));
+    }
   }
 
   private cameraPlace(dt: number): void {
@@ -1435,7 +1895,7 @@ export class InsideView {
     const city = this.city, stage = this.stage;
     if (!city || !stage) return null;
     const o = this.eye, d = stage.ray({ eye: this.eye, at: this.at, fov: this.cityFov }, x, y);
-    let best: Target | null = null, bt = 18;
+    let best: Target | null = null, bt = city.isSoldier ? 95 : 18;
     const post = (cx: number, cy: number, r: number, z0: number, z1: number): number => {
       const a = d[0] * d[0] + d[1] * d[1], ox = o[0] - cx, oy = o[1] - cy;
       const b = ox * d[0] + oy * d[1], c = ox * ox + oy * oy - r * r, q = b * b - a * c;
@@ -1450,7 +1910,7 @@ export class InsideView {
     for (const n of city.npcs.values()) {
       const h = n.actor.head();
       const hitZ1 = n.spec.kind === 'mounted' ? h[2] + 0.35 : h[2] + 0.25;
-      const t = post(n.actor.x, n.actor.y, n.spec.kind === 'mounted' ? 0.65 : 0.44, n.actor.z, hitZ1);
+      const t = post(n.actor.x, n.actor.y, n.spec.kind === 'mounted' ? 0.72 : 0.48, n.actor.z, hitZ1);
       if (t < bt) {
         bt = t;
         const hpLabel = `${Math.ceil(n.hp)}/${Math.ceil(n.maxHp)}`;
@@ -1459,29 +1919,34 @@ export class InsideView {
           a: n.actor,
           at: [h[0], h[1], hitZ1],
           label: n.isHostile
-            ? `⚔️ ${n.spec.displayName} (${hpLabel} HP)`
-            : n.isFriendlyVillager
-              ? `Konuş: ${n.actor.who.name} (R: Kontrol et)`
+            ? `🎯 ${n.spec.displayName} (${hpLabel} HP)`
+            : n.isFriendlyControllable
+              ? n.isFriendlyVillager
+                ? `👷 ${n.actor.who.name} (R: Kontrol et)`
+                : `🪖 ${n.spec.displayName} (${hpLabel} HP · R: Kontrol et)`
               : n.isCombat
                 ? `🛡️ ${n.spec.displayName} (${hpLabel} HP)`
                 : `Konuş: ${n.actor.who.call}`,
           unitId: n.unitId,
           friendlyVillager: n.isFriendlyVillager,
+          friendlyControllable: n.isFriendlyControllable,
           hostile: n.isHostile,
         };
       }
     }
-    for (const dr of city.doors) {
-      if (Math.hypot(dr.x - city.me.x, dr.y - city.me.y) > 16) continue;
-      const t = post(dr.x, dr.y, 0.85, 0, 2.5);
-      if (t < bt) {
-        bt = t;
-        best = {
-          kind: 'door',
-          at: [dr.x, dr.y, 1.5],
-          label: `${DOOR_ICON[dr.place.kind]} ${DOOR_ACTION[dr.place.kind]} (${dr.place.name})`,
-          cityDoor: dr,
-        };
+    if (!city.isSoldier) {
+      for (const dr of city.doors) {
+        if (Math.hypot(dr.x - city.me.x, dr.y - city.me.y) > 16) continue;
+        const t = post(dr.x, dr.y, 0.85, 0, 2.5);
+        if (t < bt) {
+          bt = t;
+          best = {
+            kind: 'door',
+            at: [dr.x, dr.y, 1.5],
+            label: `${DOOR_ICON[dr.place.kind]} ${DOOR_ACTION[dr.place.kind]} (${dr.place.name})`,
+            cityDoor: dr,
+          };
+        }
       }
     }
     return best;
@@ -1551,7 +2016,17 @@ export class InsideView {
     if (this.closing || this.switching) return;
     if (this.mode === 'city' && this.city) {
       if (this.city.myDead) return;
-      // Check center crosshair target first when locked
+      if (this.city.isSoldier) {
+        // [E] as a soldier chats with nearby friendly townsfolk/allies or fires at aimed enemy
+        const nearP = this.city.nearestPerson(this.yaw, 4.0);
+        if (nearP && !nearP.isHostile) {
+          this.city.chatWith(nearP.actor);
+          return;
+        }
+        this.fireSoldierAt(0.5, 0.5);
+        return;
+      }
+      // Check center crosshair target first when locked (villager)
       if (this.locked) {
         const aim = this.findInCity(0.5, 0.5);
         if (aim?.kind === 'door' && aim.cityDoor && Math.hypot(aim.cityDoor.x - this.city.me.x, aim.cityDoor.y - this.city.me.y) < 7.5) {
@@ -1618,6 +2093,11 @@ export class InsideView {
 
     if (this.mode === 'city' && this.city) {
       if (this.city.myDead) return;
+      if (this.city.isSoldier) {
+        // Unlocked soldier left-click fires straight at the clicked enemy/point!
+        this.fireSoldierAt(sx, sy);
+        return;
+      }
       const t = this.findInCity(sx, sy);
       if (t?.kind === 'door' && t.cityDoor) {
         void this.enterPlaceFromCity(t.cityDoor);
@@ -1695,6 +2175,47 @@ export class InsideView {
     // Speech bubbles
     this.syncBubbles(city.bubbles, city.me, W, H);
 
+    // Tactical soldier crosshair + hitmarker + aimed target readout
+    const showCombatReticle = city.isSoldier && !city.myDead;
+    const showReticle = (showCombatReticle || this.locked) && this.isOpen;
+    this.reticle.classList.toggle('on', showReticle);
+    this.reticle.classList.toggle('combat', showCombatReticle);
+    this.reticle.classList.toggle('ads', showCombatReticle && this.adsBlend > 0.35);
+    if (showCombatReticle) {
+      const gap = Math.round(lerp(7, 3, this.adsBlend) + city.recoil * 9);
+      this.reticle.style.setProperty('--gap', `${gap}px`);
+      const aim = this.raycastAim(0.5, 0.5);
+      const hasTarget = aim.targetId !== null && aim.label !== '';
+      this.reticle.classList.toggle('target-hostile', hasTarget && aim.isHostile);
+      this.reticle.classList.toggle('target-ally', hasTarget && !aim.isHostile);
+      const infoText = hasTarget
+        ? `${aim.isHostile ? '⚔️' : '💚'} ${aim.label} · ${Math.ceil(aim.hp)}/${Math.ceil(aim.maxHp)} HP · ${Math.round(aim.dist)}m`
+        : '';
+      if (infoText !== this.lastAimInfoText) {
+        this.lastAimInfoText = infoText;
+        this.aimInfo.textContent = infoText;
+        this.aimInfo.classList.toggle('on', infoText !== '');
+        this.aimInfo.classList.toggle('hostile', hasTarget && aim.isHostile);
+        this.aimInfo.classList.toggle('ally', hasTarget && !aim.isHostile);
+      }
+    } else if (this.lastAimInfoText !== '') {
+      this.lastAimInfoText = '';
+      this.aimInfo.textContent = '';
+      this.aimInfo.classList.remove('on', 'hostile', 'ally');
+      this.reticle.classList.remove('target-hostile', 'target-ally');
+    }
+
+    // Hitmarker X flash on hit (white/crimson) or kill (gold!)
+    const hm = clamp(city.hitMarker, 0, 1);
+    if (hm > 0.02) {
+      this.hitMark.style.opacity = hm.toFixed(2);
+      this.hitMark.classList.toggle('kill', city.hitMarkerKill);
+      const sc = 0.85 + hm * 0.35;
+      this.hitMark.style.transform = `translate(-50%,-50%) scale(${sc.toFixed(2)})`;
+    } else if (this.hitMark.style.opacity !== '0') {
+      this.hitMark.style.opacity = '0';
+    }
+
     // Floating combat HP plates on nearby enemies & actively fighting / wounded soldiers
     const activeTags = new Set<number>();
     for (let i = 0; i < city.overheadTags.length; i++) {
@@ -1735,7 +2256,7 @@ export class InsideView {
       }
     }
 
-    // Crimson directional hit vignette when worker takes damage
+    // Crimson directional hit vignette when controlled unit takes damage
     const vAlpha = clamp(city.myHitVignette, 0, 1);
     if (vAlpha > 0.01) {
       const rel = turn(this.yaw, city.myHitWorldYaw);
@@ -1747,22 +2268,37 @@ export class InsideView {
       this.hitOverlay.style.opacity = '0';
     }
 
-    // Villager survival HP bar & nearby battle counter (bottom-left)
+    // Player survival / Soldier tactical combat card (bottom-left)
     const showHp = city.unitId !== null || city.myDead || city.nearbyHostileCount > 0;
-    const hpKey = `${showHp ? 1 : 0}|${Math.ceil(city.myHp)}/${Math.ceil(city.myMaxHp)}|${city.myDead ? 1 : 0}|${city.nearbyHostileCount}|${city.me.who.name}`;
+    const readyPct = city.meReloadDur > 0 ? Math.round(clamp(1 - city.meCooldown / city.meReloadDur, 0, 1) * 100) : 100;
+    const roleLabel = city.isSoldier ? city.meSpec.displayName : city.me.who.name;
+    const hpKey = `${showHp ? 1 : 0}|${city.isSoldier ? 1 : 0}|${Math.ceil(city.myHp)}/${Math.ceil(city.myMaxHp)}|${city.myDead ? 1 : 0}|${city.nearbyHostileCount}|${roleLabel}|${city.meKills}|${Math.round(readyPct / 5)}`;
     if (hpKey !== this.hpState) {
       this.hpState = hpKey;
       this.hpBox.classList.toggle('on', showHp);
+      this.hpBox.classList.toggle('soldier', city.isSoldier);
       if (showHp) {
         const pct = clamp(city.myMaxHp > 0 ? (city.myHp / city.myMaxHp) * 100 : 0, 0, 100);
         const col = city.myDead ? '#991b1b' : pct > 55 ? '#22c55e' : pct > 28 ? '#f59e0b' : '#ef4444';
+        const icon = city.myDead
+          ? '☠️'
+          : !city.isSoldier
+            ? '👷'
+            : city.meIsMonk
+              ? '⛑️'
+              : city.isMounted
+                ? '🐎'
+                : city.meIsRanged
+                  ? '🎯'
+                  : '⚔️';
         const row = document.createElement('div');
         row.className = 'inside-hp-row';
         const who = document.createElement('b');
-        who.textContent = city.myDead ? `☠️ ${city.me.who.name} düştü!` : `👷 ${city.me.who.name}`;
+        who.textContent = city.myDead ? `☠️ ${roleLabel} düştü!` : `${icon} ${roleLabel}`;
         const num = document.createElement('span');
         num.textContent = `${Math.ceil(city.myHp)} / ${Math.ceil(city.myMaxHp)}`;
         row.append(who, num);
+
         const track = document.createElement('div');
         track.className = 'inside-hp-track';
         const bar = document.createElement('div');
@@ -1770,21 +2306,45 @@ export class InsideView {
         bar.style.width = `${pct.toFixed(0)}%`;
         bar.style.background = col;
         track.append(bar);
-        this.hpBox.replaceChildren(row, track);
+
+        const nodes: HTMLElement[] = [row, track];
+
+        if (city.isSoldier && !city.myDead) {
+          const statRow = document.createElement('div');
+          statRow.className = 'inside-weapon-row';
+          const wLabel = document.createElement('span');
+          const modeIcon = city.meIsMonk ? '✨ Şifa' : city.meIsRanged ? `🎯 Menzil ${Math.round(city.meWeaponRangeM)}m` : '⚔️ Yakın';
+          wLabel.textContent = `${modeIcon} · ATK ${city.meAttackStat}`;
+          const killBadge = document.createElement('b');
+          killBadge.className = 'inside-kills';
+          killBadge.textContent = `🏅 ${city.meKills}`;
+          statRow.append(wLabel, killBadge);
+
+          const cdTrack = document.createElement('div');
+          cdTrack.className = 'inside-cd-track';
+          const cdFill = document.createElement('div');
+          cdFill.className = 'inside-cd-fill';
+          cdFill.style.width = `${readyPct}%`;
+          cdFill.classList.toggle('ready', readyPct >= 98);
+          cdTrack.append(cdFill);
+          nodes.push(statRow, cdTrack);
+        }
+
         if (city.nearbyHostileCount > 0) {
           const alert = document.createElement('div');
           alert.className = 'inside-alert-pill';
           alert.textContent = `⚔️ Yakında düşman: ${city.nearbyHostileCount}`;
-          this.hpBox.append(alert);
+          nodes.push(alert);
         }
+        this.hpBox.replaceChildren(...nodes);
       } else {
         this.hpBox.replaceChildren();
       }
     }
 
-    // Floating markers on nearby enterable doors (within 14m)
+    // Floating markers on nearby enterable doors (only for villagers; keep combat view clean for soldiers!)
     const activePins = new Set<string>();
-    if (!city.myDead) {
+    if (!city.myDead && !city.isSoldier) {
       for (const d of city.doors) {
         const dist = Math.hypot(d.x - city.me.x, d.y - city.me.y);
         if (dist > 14 || (!d.place.indoors && dist > 10)) continue;
@@ -1813,19 +2373,27 @@ export class InsideView {
     }
 
     // Contextual interaction prompt
-    const nearDoor = city.nearestDoor(this.yaw, 4.4);
-    const nearPerson = !nearDoor ? city.nearestPerson(this.yaw, 3.8) : null;
+    const nearDoor = !city.isSoldier ? city.nearestDoor(this.yaw, 4.4) : null;
+    const nearPerson = !nearDoor ? city.nearestPerson(this.yaw, 4.2) : null;
     let pText = '';
     if (city.myDead) {
-      pText = 'İşçi savaşta düştü · [R] Başka işçiye geç  ·  [Esc] Haritaya dön';
+      pText = city.isSoldier
+        ? 'Asker savaşta düştü · [R] Başka askere geç  ·  [Esc] Haritaya dön'
+        : 'İşçi savaşta düştü · [R] Başka işçiye geç  ·  [Esc] Haritaya dön';
     } else if (nearDoor) {
       pText = `[E] ${DOOR_ICON[nearDoor.place.kind]} ${DOOR_ACTION[nearDoor.place.kind]} (${nearDoor.place.name})`;
     } else if (nearPerson) {
-      pText = nearPerson.isHostile
-        ? `[E] ⛏️ Savun: ${nearPerson.displayName}  ·  [G] Asker çağır`
-        : nearPerson.isFriendlyVillager
+      if (nearPerson.isHostile) {
+        pText = city.isSoldier
+          ? `[Sol Tık / Boşluk] ⚔️ Saldır: ${nearPerson.displayName}`
+          : `[E] ⛏️ Savun: ${nearPerson.displayName}  ·  [G] Asker çağır`;
+      } else if (nearPerson.isFriendlyControllable) {
+        pText = nearPerson.isFriendlyVillager
           ? `[E] Konuş: ${nearPerson.actor.who.name}  ·  [R] Kontrolü devral`
-          : `[E] Konuş: ${nearPerson.actor.who.call}`;
+          : `[R] 🪖 ${nearPerson.displayName} kontrolünü devral  ·  [E] Selamla`;
+      } else {
+        pText = `[E] Konuş: ${nearPerson.actor.who.call}`;
+      }
     } else if (this.zoomOutCharge > 0) {
       pText = 'Haritaya dönmek için tekerleği bir kez daha geriye kaydırın';
     }
@@ -1838,7 +2406,7 @@ export class InsideView {
     this.syncAlertsAndClock();
     this.target = !this.locked && this.hover && !this.drag?.moved && !this.closing ? this.findInCity(this.hover.x, this.hover.y) : null;
     const t = this.target;
-    this.canvas.style.cursor = this.locked ? 'none' : this.drag?.moved ? 'grabbing' : t && t.label ? 'pointer' : 'crosshair';
+    this.canvas.style.cursor = this.locked ? 'none' : this.drag?.moved ? 'grabbing' : t && t.label && !city.isSoldier ? 'pointer' : 'crosshair';
     if (!this.locked && t && t.label && this.hover) {
       if (this.tip.textContent !== t.label) this.tip.textContent = t.label;
       this.tip.style.opacity = '1';
@@ -1853,23 +2421,20 @@ export class InsideView {
   private buttonsCity(
     city: CityLive,
     nearDoor: CityDoor | null,
-    nearPerson: { unitId: number; actor: Actor; isFriendlyVillager: boolean; isHostile: boolean; displayName: string } | null,
+    nearPerson: NearbyCityPerson | null,
   ): void {
     const wantFp = this.wantDist < 0.05;
     const hasEnemy = city.nearbyHostileCount > 0 ? 1 : 0;
-    const state = `city|${city.myDead ? 1 : 0}|${hasEnemy}|${wantFp ? 1 : 0}|${this.locked ? 1 : 0}|${nearDoor?.place.id ?? ''}|${nearPerson?.unitId ?? ''}|${city.unitId ?? ''}`;
+    const state = `city|${city.isSoldier ? 1 : 0}|${city.myDead ? 1 : 0}|${hasEnemy}|${wantFp ? 1 : 0}|${this.locked ? 1 : 0}|${nearDoor?.place.id ?? ''}|${nearPerson?.unitId ?? ''}|${city.unitId ?? ''}`;
     if (state === this.barState) return;
     this.barState = state;
     const list: Array<[string, () => void, string?]> = [];
     if (city.myDead) {
       list.push([
-        '👷 Başka işçiye geç (R)',
+        city.isSoldier ? '🪖 Başka askere geç (R)' : '👷 Başka işçiye geç (R)',
         () => {
-          if (city.switchToNearestAliveVillager()) {
-            this.unitId = city.unitId;
-            this.handledDeath = false;
-            this.heading();
-            this.barState = '';
+          if (city.switchToNearestAliveFriendly(city.isSoldier)) {
+            this.onUnitSwitched();
           }
         },
         'enter',
@@ -1883,16 +2448,40 @@ export class InsideView {
     }
     if (nearPerson) {
       if (nearPerson.isHostile) {
-        list.push([`⛏️ Savun: ${nearPerson.displayName} (E)`, () => city.selfDefend(nearPerson.unitId), 'danger']);
+        if (city.isSoldier) {
+          list.push([`🎯 Saldır: ${nearPerson.displayName}`, () => this.fireSoldierAt(0.5, 0.5), 'danger']);
+        } else {
+          list.push([`⛏️ Savun: ${nearPerson.displayName} (E)`, () => city.selfDefend(nearPerson.unitId), 'danger']);
+        }
       } else {
-        list.push([`💬 Konuş: ${nearPerson.actor.who.name}`, () => city.chatWith(nearPerson.actor)]);
-        if (nearPerson.isFriendlyVillager) {
-          list.push([`👷 ${nearPerson.actor.who.name}'i kontrol et`, () => { this.unitId = nearPerson.unitId; city.bindUnit(nearPerson.unitId, true); this.heading(); this.barState = ''; }]);
+        if (!city.isSoldier) {
+          list.push([`💬 Konuş: ${nearPerson.actor.who.name}`, () => city.chatWith(nearPerson.actor)]);
+        }
+        if (nearPerson.isFriendlyControllable) {
+          const takeLabel = nearPerson.isFriendlyVillager
+            ? `👷 ${nearPerson.actor.who.name}'i kontrol et (R)`
+            : `🪖 ${nearPerson.displayName} kontrol et (R)`;
+          list.push([
+            takeLabel,
+            () => {
+              city.bindUnit(nearPerson.unitId, true);
+              this.onUnitSwitched();
+            },
+            'enter',
+          ]);
         }
       }
     }
-    if (hasEnemy) {
-      list.push(['📣 Yardım çağır (G)', () => city.callHelp(), 'help']);
+    list.push([
+      city.isSoldier ? '🔄 Asker Değiştir (Tab)' : '🪖 Askere Geç (Tab)',
+      () => {
+        if (city.cycleFriendlyUnit(true)) {
+          this.onUnitSwitched();
+        }
+      },
+    ]);
+    if (hasEnemy || city.isSoldier) {
+      list.push([city.isSoldier ? '📣 Birlik Çağır (G)' : '📣 Yardım çağır (G)', () => city.callHelp(), 'help']);
     }
     list.push([wantFp ? '🎥 3. Şahıs (F)' : '👁️ 1. Şahıs FPS (F)', () => this.toggleFirstPerson()]);
     if (!this.locked) {
@@ -1905,6 +2494,8 @@ export class InsideView {
   // ------------------------------------------------------------------ Overlays: Place Mode
   private overlayPlace(live: Live): void {
     const r = this.root.getBoundingClientRect(), W = r.width, H = r.height;
+    this.reticle.classList.toggle('on', this.locked && this.isOpen);
+    this.reticle.classList.remove('combat', 'ads', 'target-hostile', 'target-ally');
     this.syncBubbles(live.bubbles, live.me, W, H);
     this.syncAlertsAndClock();
 
