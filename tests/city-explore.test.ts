@@ -18,10 +18,11 @@ import {
   tileToCity,
 } from '../src/inside/cityMath';
 import { districtName, isControllableFriendlyUnit, isFriendlySoldierUnit } from '../src/inside/CityLive';
-import { buildCombatPerson, getUnitVisualSpec, projectilePose3D } from '../src/inside/combatProfiles';
+import { buildCombatPerson, getUnitVisualSpec, playerColorNum, projectilePose3D } from '../src/inside/combatProfiles';
 import { buildViewmodelTransform } from '../src/inside/CombatRenderer';
 import { MOTIONS, type MotionName } from '../src/inside/Motions';
-import { readRest, Skeleton } from '../src/inside/Skeleton';
+import { BONES, readRest, Skeleton } from '../src/inside/Skeleton';
+import { makeUniform, STRIDE } from '../src/inside/UniformMesh';
 
 const config: MatchConfig = {
   seed: 2026,
@@ -243,11 +244,70 @@ describe('3D continuous city exploration', () => {
     }
   });
 
-  it('evaluates all procedural combat, riding, flinch, and death IK motions without NaNs', () => {
+  function loadSoldierRest() {
     const raw = gunzipSync(readFileSync('public/assets/inside/people.bin.gz'));
     const hLen = new DataView(raw.buffer, raw.byteOffset).getUint32(0, true);
     const head = JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + hLen))) as { rest: { man: number[] } };
-    const rest = readRest(head.rest.man);
+    return readRest(head.rest.man);
+  }
+
+  it('fits team-colored FPS uniforms to the soldier skeleton at both distances', () => {
+    const { players } = new GameEngine(config);
+    const rest = loadSoldierRest();
+    const checked = new Set<string>();
+    for (const owner of [players[0], players[1], { ...players[1], civ: 'saracens' as const }]) {
+      for (const type of Object.keys(UNITS) as UnitTypeId[]) {
+        const unit = { id: 42, ownerId: owner.id, type, kills: 0 } as UnitEntity;
+        const { look } = buildCombatPerson(unit, owner);
+        const { kind } = getUnitVisualSpec(type, owner.civ);
+        if (type === 'villager' || type === 'civilian' || kind === 'cart' || kind === 'siege') {
+          expect(look.uniform).toBeUndefined();
+          continue;
+        }
+        const kit = look.uniform!;
+        expect(kit, type).toBeDefined();
+        expect(Boolean(kit.mounted)).toBe(kind === 'mounted');
+        expect(look.extra?.color).toBe(playerColorNum(owner, unit.ownerId));
+        expect(['m_shirt', 'm_tee']).toContain(look.outfit);
+        const key = JSON.stringify(kit);
+        if (checked.has(key)) continue;
+        checked.add(key);
+        for (const distant of [false, true]) {
+          const { vertices, indices } = makeUniform(kit, rest, distant);
+          expect(vertices.length % STRIDE).toBe(0);
+          expect(indices.length).toBeGreaterThan(0);
+          expect(indices.length % 3).toBe(0);
+          expect(indices.every(i => i < vertices.length / STRIDE)).toBe(true);
+          let teamDye = false;
+          for (let i = 0; i < vertices.length; i += STRIDE) {
+            if (vertices[i + 6] === 12) teamDye = true;
+            if (vertices[i + 16] >= BONES || vertices[i + 17] >= BONES ||
+                vertices[i + 20] + vertices[i + 21] !== 255) throw new Error('Invalid skin weights for ' + key);
+          }
+          expect(teamDye, key).toBe(true);
+        }
+      }
+    }
+  });
+
+  it('matches FPS clothing to the strategy unit and its civilization', () => {
+    const { players } = new GameEngine(config);
+    const outfit = (type: UnitTypeId, civ: 'britons' | 'saracens' | 'turkiye') =>
+      buildCombatPerson({ type, id: 42, ownerId: 0, kills: 0 } as UnitEntity, { ...players[0], civ }).look.uniform;
+    expect(outfit('champion', 'britons')).toMatchObject({ cut: 'plate', helm: 'armet_plumed' });
+    expect(outfit('champion', 'saracens')).toMatchObject({ cut: 'lamellar', helm: 'turban_aigrette', disc: true });
+    expect(getUnitVisualSpec('champion', 'saracens').weaponR).toBe('scimitar');
+    expect(outfit('archer', 'britons')?.helm).toBe('hood_yeoman');
+    expect(outfit('archer', 'saracens')?.helm).toBe('desert_hood');
+    expect(outfit('piyade', 'turkiye')).toMatchObject({ cut: 'fatigues', helm: 'kevlar_helmet', bandolier: false });
+    expect(outfit('makineli_tufekci', 'turkiye')?.bandolier).toBe(true);
+    expect(outfit('tokatci', 'turkiye')?.cut).toBe('tokatci');
+    expect(outfit('poyraz_alp', 'turkiye')).toMatchObject({ cut: 'alp', mounted: true });
+    expect(outfit('poyraz_alp_foot', 'turkiye')).toMatchObject({ cut: 'alp', mounted: false });
+  });
+
+  it('evaluates all procedural combat, riding, flinch, and death IK motions without NaNs', () => {
+    const rest = loadSoldierRest();
     const skel = new Skeleton(rest, 1.0, 1.0);
     const pose = new Float32Array(80);
 

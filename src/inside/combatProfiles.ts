@@ -2,19 +2,20 @@
 // for rendering live RTS battles inside the 3D city view. Zero DOM/WebGL dependencies.
 import {
   PLAYER_COLORS,
+  type CivId,
   type PlayerState,
   type ProjectileEntity,
   type UnitEntity,
   type UnitTypeId,
 } from '../core/types';
 import { METRES_PER_TILE } from '../town/Town';
-import { passerBy, workerPerson, type Person } from './Folk';
-import type { Cloth } from './People';
+import { passerBy, person, workerPerson, type Person } from './Folk';
+import { soldierLook } from './SoldierLook';
 import { clamp, lerp } from './math';
 import { cityGroundZ, tileToCity, type TownOrigin } from './cityMath';
 
 export type CombatUnitKind = 'human' | 'mounted' | 'siege' | 'cart';
-export type HelmetMeshId = 'none' | 'kettle' | 'great_helm' | 'spiked_helm' | 'turban' | 'modern_helm' | 'kalpak';
+
 export type WeaponRMeshId =
   | 'none'
   | 'club'
@@ -31,8 +32,8 @@ export type WeaponRMeshId =
   | 'staff'
   | 'pickaxe';
 export type WeaponLMeshId = 'none' | 'bow' | 'longbow' | 'round_shield' | 'kite_shield' | 'buckler';
-export type BackPropMeshId = 'none' | 'quiver' | 'cape' | 'backpack';
-export type ChestArmorMeshId = 'none' | 'plate' | 'mail' | 'tactical';
+export type BackPropMeshId = 'none' | 'quiver' | 'backpack';
+
 export type MountMeshId = 'none' | 'horse' | 'armored_horse' | 'camel';
 export type SiegeMeshId = 'none' | 'ram' | 'capped_ram' | 'mangonel' | 'scorpion' | 'cannon' | 'trebuchet' | 'cart';
 export type CombatAttackMotion =
@@ -52,18 +53,12 @@ export type CombatAttackMotion =
 export interface UnitVisualSpec {
   kind: CombatUnitKind;
   displayName: string;
-  helmet: HelmetMeshId;
   weaponR: WeaponRMeshId;
   weaponL: WeaponLMeshId;
   backProp: BackPropMeshId;
-  chestArmor: ChestArmorMeshId;
   mount: MountMeshId;
   siege: SiegeMeshId;
   attackMotion: CombatAttackMotion;
-  /** True for modern olive/camo Turkish infantry instead of medieval surcoats. */
-  modernMilitary?: boolean;
-  /** True for high-gloss metal limbs/torso look. */
-  armoredTier?: 0 | 1 | 2 | 3;
   /** Approximate visual radius for culling & UI tag height. */
   tagHeight: number;
 }
@@ -71,190 +66,199 @@ export interface UnitVisualSpec {
 const DEFAULT_SPEC: UnitVisualSpec = {
   kind: 'human',
   displayName: 'Asker',
-  helmet: 'kettle',
   weaponR: 'sword',
   weaponL: 'round_shield',
   backProp: 'none',
-  chestArmor: 'mail',
   mount: 'none',
   siege: 'none',
   attackMotion: 'slash',
-  armoredTier: 1,
   tagHeight: 2.05,
 };
 
 const UNIT_SPECS: Record<UnitTypeId, UnitVisualSpec> = {
   villager: {
-    kind: 'human', displayName: 'İşçi', helmet: 'none', weaponR: 'none', weaponL: 'none',
-    backProp: 'none', chestArmor: 'none', mount: 'none', siege: 'none', attackMotion: 'toolSwing', tagHeight: 2.0,
+    kind: 'human', displayName: 'İşçi', weaponR: 'none', weaponL: 'none',
+    backProp: 'none', mount: 'none', siege: 'none', attackMotion: 'toolSwing', tagHeight: 2.0,
   },
   civilian: {
-    kind: 'human', displayName: 'Vatandaş', helmet: 'none', weaponR: 'none', weaponL: 'none',
-    backProp: 'none', chestArmor: 'none', mount: 'none', siege: 'none', attackMotion: 'toolSwing', tagHeight: 1.95,
+    kind: 'human', displayName: 'Vatandaş', weaponR: 'none', weaponL: 'none',
+    backProp: 'none', mount: 'none', siege: 'none', attackMotion: 'toolSwing', tagHeight: 1.95,
   },
   monk: {
-    kind: 'human', displayName: 'Keşiş', helmet: 'none', weaponR: 'staff', weaponL: 'none',
-    backProp: 'cape', chestArmor: 'none', mount: 'none', siege: 'none', attackMotion: 'staffCast', tagHeight: 2.05,
+    kind: 'human', displayName: 'Keşiş', weaponR: 'staff', weaponL: 'none',
+    backProp: 'none', mount: 'none', siege: 'none', attackMotion: 'staffCast', tagHeight: 2.05,
   },
   trade_cart: {
-    kind: 'cart', displayName: 'Ticaret Arabası', helmet: 'none', weaponR: 'none', weaponL: 'none',
-    backProp: 'none', chestArmor: 'none', mount: 'none', siege: 'cart', attackMotion: 'toolSwing', tagHeight: 2.2,
+    kind: 'cart', displayName: 'Ticaret Arabası', weaponR: 'none', weaponL: 'none',
+    backProp: 'none', mount: 'none', siege: 'cart', attackMotion: 'toolSwing', tagHeight: 2.2,
   },
   militia: {
-    kind: 'human', displayName: 'Milis', helmet: 'none', weaponR: 'club', weaponL: 'buckler',
-    backProp: 'none', chestArmor: 'none', mount: 'none', siege: 'none', attackMotion: 'slash', armoredTier: 0, tagHeight: 2.05,
+    kind: 'human', displayName: 'Milis', weaponR: 'club', weaponL: 'buckler',
+    backProp: 'none', mount: 'none', siege: 'none', attackMotion: 'slash', tagHeight: 2.05,
   },
   man_at_arms: {
-    kind: 'human', displayName: 'Kılıçlı Asker', helmet: 'kettle', weaponR: 'sword', weaponL: 'round_shield',
-    backProp: 'none', chestArmor: 'mail', mount: 'none', siege: 'none', attackMotion: 'slash', armoredTier: 1, tagHeight: 2.1,
+    kind: 'human', displayName: 'Kılıçlı Asker', weaponR: 'sword', weaponL: 'kite_shield',
+    backProp: 'none', mount: 'none', siege: 'none', attackMotion: 'slash', tagHeight: 2.1,
   },
   long_swordsman: {
-    kind: 'human', displayName: 'Uzun Kılıçlı', helmet: 'kettle', weaponR: 'sword', weaponL: 'kite_shield',
-    backProp: 'none', chestArmor: 'plate', mount: 'none', siege: 'none', attackMotion: 'slash', armoredTier: 2, tagHeight: 2.12,
+    kind: 'human', displayName: 'Uzun Kılıçlı', weaponR: 'sword', weaponL: 'kite_shield',
+    backProp: 'none', mount: 'none', siege: 'none', attackMotion: 'slash', tagHeight: 2.12,
   },
   two_handed_swordsman: {
-    kind: 'human', displayName: 'Çift Elli Kılıçlı', helmet: 'great_helm', weaponR: 'greatsword', weaponL: 'none',
-    backProp: 'cape', chestArmor: 'plate', mount: 'none', siege: 'none', attackMotion: 'slash', armoredTier: 2, tagHeight: 2.15,
+    kind: 'human', displayName: 'Çift Elli Kılıçlı', weaponR: 'greatsword', weaponL: 'none',
+    backProp: 'none', mount: 'none', siege: 'none', attackMotion: 'slash', tagHeight: 2.15,
   },
   champion: {
-    kind: 'human', displayName: 'Şampiyon', helmet: 'great_helm', weaponR: 'greatsword', weaponL: 'kite_shield',
-    backProp: 'cape', chestArmor: 'plate', mount: 'none', siege: 'none', attackMotion: 'slash', armoredTier: 3, tagHeight: 2.2,
+    kind: 'human', displayName: 'Şampiyon', weaponR: 'sword', weaponL: 'kite_shield',
+    backProp: 'none', mount: 'none', siege: 'none', attackMotion: 'slash', tagHeight: 2.2,
   },
   spearman: {
-    kind: 'human', displayName: 'Mızraklı', helmet: 'kettle', weaponR: 'spear', weaponL: 'none',
-    backProp: 'none', chestArmor: 'none', mount: 'none', siege: 'none', attackMotion: 'thrust', armoredTier: 0, tagHeight: 2.1,
+    kind: 'human', displayName: 'Mızraklı', weaponR: 'spear', weaponL: 'none',
+    backProp: 'none', mount: 'none', siege: 'none', attackMotion: 'thrust', tagHeight: 2.1,
   },
   pikeman: {
-    kind: 'human', displayName: 'Kargıcı', helmet: 'kettle', weaponR: 'spear', weaponL: 'buckler',
-    backProp: 'none', chestArmor: 'mail', mount: 'none', siege: 'none', attackMotion: 'thrust', armoredTier: 1, tagHeight: 2.12,
+    kind: 'human', displayName: 'Kargıcı', weaponR: 'spear', weaponL: 'none',
+    backProp: 'none', mount: 'none', siege: 'none', attackMotion: 'thrust', tagHeight: 2.12,
   },
   halberdier: {
-    kind: 'human', displayName: 'Baltalı Kargıcı', helmet: 'great_helm', weaponR: 'halberd', weaponL: 'none',
-    backProp: 'cape', chestArmor: 'plate', mount: 'none', siege: 'none', attackMotion: 'thrust', armoredTier: 2, tagHeight: 2.18,
+    kind: 'human', displayName: 'Baltalı Kargıcı', weaponR: 'halberd', weaponL: 'none',
+    backProp: 'none', mount: 'none', siege: 'none', attackMotion: 'thrust', tagHeight: 2.18,
   },
   archer: {
-    kind: 'human', displayName: 'Okçu', helmet: 'none', weaponR: 'none', weaponL: 'bow',
-    backProp: 'quiver', chestArmor: 'none', mount: 'none', siege: 'none', attackMotion: 'bowDraw', armoredTier: 0, tagHeight: 2.05,
+    kind: 'human', displayName: 'Okçu', weaponR: 'none', weaponL: 'bow',
+    backProp: 'quiver', mount: 'none', siege: 'none', attackMotion: 'bowDraw', tagHeight: 2.05,
   },
   crossbowman: {
-    kind: 'human', displayName: 'Arbaletçi', helmet: 'kettle', weaponR: 'crossbow', weaponL: 'none',
-    backProp: 'quiver', chestArmor: 'mail', mount: 'none', siege: 'none', attackMotion: 'crossbowAim', armoredTier: 1, tagHeight: 2.1,
+    kind: 'human', displayName: 'Arbaletçi', weaponR: 'crossbow', weaponL: 'none',
+    backProp: 'quiver', mount: 'none', siege: 'none', attackMotion: 'crossbowAim', tagHeight: 2.1,
   },
   arbalester: {
-    kind: 'human', displayName: 'Ağır Arbaletçi', helmet: 'kettle', weaponR: 'crossbow', weaponL: 'none',
-    backProp: 'quiver', chestArmor: 'plate', mount: 'none', siege: 'none', attackMotion: 'crossbowAim', armoredTier: 2, tagHeight: 2.12,
+    kind: 'human', displayName: 'Ağır Arbaletçi', weaponR: 'crossbow', weaponL: 'none',
+    backProp: 'quiver', mount: 'none', siege: 'none', attackMotion: 'crossbowAim', tagHeight: 2.12,
   },
   skirmisher: {
-    kind: 'human', displayName: 'Ciritçi', helmet: 'kettle', weaponR: 'javelin', weaponL: 'round_shield',
-    backProp: 'quiver', chestArmor: 'none', mount: 'none', siege: 'none', attackMotion: 'javelinThrow', armoredTier: 0, tagHeight: 2.08,
+    kind: 'human', displayName: 'Ciritçi', weaponR: 'javelin', weaponL: 'buckler',
+    backProp: 'quiver', mount: 'none', siege: 'none', attackMotion: 'javelinThrow', tagHeight: 2.08,
   },
   elite_skirmisher: {
-    kind: 'human', displayName: 'Seçkin Ciritçi', helmet: 'kettle', weaponR: 'javelin', weaponL: 'kite_shield',
-    backProp: 'quiver', chestArmor: 'mail', mount: 'none', siege: 'none', attackMotion: 'javelinThrow', armoredTier: 1, tagHeight: 2.1,
+    kind: 'human', displayName: 'Seçkin Ciritçi', weaponR: 'javelin', weaponL: 'kite_shield',
+    backProp: 'quiver', mount: 'none', siege: 'none', attackMotion: 'javelinThrow', tagHeight: 2.1,
   },
   longbowman: {
-    kind: 'human', displayName: 'Uzun Yaylı Okçu', helmet: 'none', weaponR: 'none', weaponL: 'longbow',
-    backProp: 'quiver', chestArmor: 'mail', mount: 'none', siege: 'none', attackMotion: 'bowDraw', armoredTier: 1, tagHeight: 2.12,
+    kind: 'human', displayName: 'Uzun Yaylı Okçu', weaponR: 'none', weaponL: 'longbow',
+    backProp: 'quiver', mount: 'none', siege: 'none', attackMotion: 'bowDraw', tagHeight: 2.12,
   },
   elite_longbowman: {
-    kind: 'human', displayName: 'Seçkin Uzun Yaylı', helmet: 'kettle', weaponR: 'none', weaponL: 'longbow',
-    backProp: 'quiver', chestArmor: 'mail', mount: 'none', siege: 'none', attackMotion: 'bowDraw', armoredTier: 2, tagHeight: 2.15,
+    kind: 'human', displayName: 'Seçkin Uzun Yaylı', weaponR: 'none', weaponL: 'longbow',
+    backProp: 'quiver', mount: 'none', siege: 'none', attackMotion: 'bowDraw', tagHeight: 2.15,
   },
   hand_cannoneer: {
-    kind: 'human', displayName: 'Tüfekçi', helmet: 'kettle', weaponR: 'hand_cannon', weaponL: 'none',
-    backProp: 'backpack', chestArmor: 'mail', mount: 'none', siege: 'none', attackMotion: 'rifleFire', armoredTier: 1, tagHeight: 2.1,
+    kind: 'human', displayName: 'Tüfekçi', weaponR: 'hand_cannon', weaponL: 'none',
+    backProp: 'none', mount: 'none', siege: 'none', attackMotion: 'rifleFire', tagHeight: 2.1,
   },
   scout_cavalry: {
-    kind: 'mounted', displayName: 'Keşif Süvarisi', helmet: 'kettle', weaponR: 'sword', weaponL: 'buckler',
-    backProp: 'none', chestArmor: 'mail', mount: 'horse', siege: 'none', attackMotion: 'rideSlash', armoredTier: 1, tagHeight: 2.65,
+    kind: 'mounted', displayName: 'Keşif Süvarisi', weaponR: 'spear', weaponL: 'buckler',
+    backProp: 'none', mount: 'horse', siege: 'none', attackMotion: 'rideSlash', tagHeight: 2.65,
   },
   light_cavalry: {
-    kind: 'mounted', displayName: 'Hafif Süvari', helmet: 'spiked_helm', weaponR: 'scimitar', weaponL: 'round_shield',
-    backProp: 'cape', chestArmor: 'mail', mount: 'horse', siege: 'none', attackMotion: 'rideSlash', armoredTier: 1, tagHeight: 2.68,
+    kind: 'mounted', displayName: 'Hafif Süvari', weaponR: 'sword', weaponL: 'kite_shield',
+    backProp: 'none', mount: 'horse', siege: 'none', attackMotion: 'rideSlash', tagHeight: 2.68,
   },
   knight: {
-    kind: 'mounted', displayName: 'Şövalye', helmet: 'great_helm', weaponR: 'sword', weaponL: 'kite_shield',
-    backProp: 'cape', chestArmor: 'plate', mount: 'armored_horse', siege: 'none', attackMotion: 'rideSlash', armoredTier: 2, tagHeight: 2.78,
+    kind: 'mounted', displayName: 'Şövalye', weaponR: 'sword', weaponL: 'kite_shield',
+    backProp: 'none', mount: 'armored_horse', siege: 'none', attackMotion: 'rideSlash', tagHeight: 2.78,
   },
   cavalier: {
-    kind: 'mounted', displayName: 'Ağır Şövalye', helmet: 'great_helm', weaponR: 'greatsword', weaponL: 'kite_shield',
-    backProp: 'cape', chestArmor: 'plate', mount: 'armored_horse', siege: 'none', attackMotion: 'rideSlash', armoredTier: 3, tagHeight: 2.82,
+    kind: 'mounted', displayName: 'Ağır Şövalye', weaponR: 'sword', weaponL: 'kite_shield',
+    backProp: 'none', mount: 'armored_horse', siege: 'none', attackMotion: 'rideSlash', tagHeight: 2.82,
   },
   cavalry_archer: {
-    kind: 'mounted', displayName: 'Atlı Okçu', helmet: 'spiked_helm', weaponR: 'none', weaponL: 'bow',
-    backProp: 'quiver', chestArmor: 'mail', mount: 'horse', siege: 'none', attackMotion: 'rideBow', armoredTier: 1, tagHeight: 2.65,
+    kind: 'mounted', displayName: 'Atlı Okçu', weaponR: 'none', weaponL: 'bow',
+    backProp: 'quiver', mount: 'horse', siege: 'none', attackMotion: 'rideBow', tagHeight: 2.65,
   },
   heavy_cavalry_archer: {
-    kind: 'mounted', displayName: 'Ağır Atlı Okçu', helmet: 'spiked_helm', weaponR: 'none', weaponL: 'bow',
-    backProp: 'quiver', chestArmor: 'plate', mount: 'armored_horse', siege: 'none', attackMotion: 'rideBow', armoredTier: 2, tagHeight: 2.72,
+    kind: 'mounted', displayName: 'Ağır Atlı Okçu', weaponR: 'none', weaponL: 'bow',
+    backProp: 'quiver', mount: 'armored_horse', siege: 'none', attackMotion: 'rideBow', tagHeight: 2.72,
   },
   camel_rider: {
-    kind: 'mounted', displayName: 'Develi Süvari', helmet: 'turban', weaponR: 'scimitar', weaponL: 'round_shield',
-    backProp: 'none', chestArmor: 'mail', mount: 'camel', siege: 'none', attackMotion: 'rideSlash', armoredTier: 1, tagHeight: 2.82,
+    kind: 'mounted', displayName: 'Develi Süvari', weaponR: 'spear', weaponL: 'round_shield',
+    backProp: 'none', mount: 'camel', siege: 'none', attackMotion: 'rideSlash', tagHeight: 2.82,
   },
   heavy_camel_rider: {
-    kind: 'mounted', displayName: 'Ağır Develi Süvari', helmet: 'turban', weaponR: 'scimitar', weaponL: 'round_shield',
-    backProp: 'cape', chestArmor: 'plate', mount: 'camel', siege: 'none', attackMotion: 'rideSlash', armoredTier: 2, tagHeight: 2.86,
+    kind: 'mounted', displayName: 'Ağır Develi Süvari', weaponR: 'scimitar', weaponL: 'round_shield',
+    backProp: 'none', mount: 'camel', siege: 'none', attackMotion: 'rideSlash', tagHeight: 2.86,
   },
   mameluke: {
-    kind: 'mounted', displayName: 'Memlük', helmet: 'turban', weaponR: 'scimitar', weaponL: 'round_shield',
-    backProp: 'cape', chestArmor: 'plate', mount: 'camel', siege: 'none', attackMotion: 'rideSlash', armoredTier: 2, tagHeight: 2.86,
+    kind: 'mounted', displayName: 'Memlük', weaponR: 'scimitar', weaponL: 'round_shield',
+    backProp: 'none', mount: 'camel', siege: 'none', attackMotion: 'rideSlash', tagHeight: 2.86,
   },
   elite_mameluke: {
-    kind: 'mounted', displayName: 'Seçkin Memlük', helmet: 'turban', weaponR: 'scimitar', weaponL: 'round_shield',
-    backProp: 'cape', chestArmor: 'plate', mount: 'camel', siege: 'none', attackMotion: 'rideSlash', armoredTier: 3, tagHeight: 2.9,
+    kind: 'mounted', displayName: 'Seçkin Memlük', weaponR: 'scimitar', weaponL: 'round_shield',
+    backProp: 'none', mount: 'camel', siege: 'none', attackMotion: 'rideSlash', tagHeight: 2.9,
   },
   battering_ram: {
-    kind: 'siege', displayName: 'Koçbaşı', helmet: 'none', weaponR: 'none', weaponL: 'none',
-    backProp: 'none', chestArmor: 'none', mount: 'none', siege: 'ram', attackMotion: 'thrust', tagHeight: 2.6,
+    kind: 'siege', displayName: 'Koçbaşı', weaponR: 'none', weaponL: 'none',
+    backProp: 'none', mount: 'none', siege: 'ram', attackMotion: 'thrust', tagHeight: 2.6,
   },
   capped_ram: {
-    kind: 'siege', displayName: 'Zırhlı Koçbaşı', helmet: 'none', weaponR: 'none', weaponL: 'none',
-    backProp: 'none', chestArmor: 'none', mount: 'none', siege: 'capped_ram', attackMotion: 'thrust', tagHeight: 2.7,
+    kind: 'siege', displayName: 'Zırhlı Koçbaşı', weaponR: 'none', weaponL: 'none',
+    backProp: 'none', mount: 'none', siege: 'capped_ram', attackMotion: 'thrust', tagHeight: 2.7,
   },
   mangonel: {
-    kind: 'siege', displayName: 'Mancınık', helmet: 'none', weaponR: 'none', weaponL: 'none',
-    backProp: 'none', chestArmor: 'none', mount: 'none', siege: 'mangonel', attackMotion: 'slash', tagHeight: 2.8,
+    kind: 'siege', displayName: 'Mancınık', weaponR: 'none', weaponL: 'none',
+    backProp: 'none', mount: 'none', siege: 'mangonel', attackMotion: 'slash', tagHeight: 2.8,
   },
   onager: {
-    kind: 'siege', displayName: 'Ağır Mancınık', helmet: 'none', weaponR: 'none', weaponL: 'none',
-    backProp: 'none', chestArmor: 'none', mount: 'none', siege: 'mangonel', attackMotion: 'slash', tagHeight: 2.9,
+    kind: 'siege', displayName: 'Ağır Mancınık', weaponR: 'none', weaponL: 'none',
+    backProp: 'none', mount: 'none', siege: 'mangonel', attackMotion: 'slash', tagHeight: 2.9,
   },
   scorpion: {
-    kind: 'siege', displayName: 'Akrep Ballista', helmet: 'none', weaponR: 'none', weaponL: 'none',
-    backProp: 'none', chestArmor: 'none', mount: 'none', siege: 'scorpion', attackMotion: 'crossbowAim', tagHeight: 2.3,
+    kind: 'siege', displayName: 'Akrep Ballista', weaponR: 'none', weaponL: 'none',
+    backProp: 'none', mount: 'none', siege: 'scorpion', attackMotion: 'crossbowAim', tagHeight: 2.3,
   },
   bombard_cannon: {
-    kind: 'siege', displayName: 'Şahi Topu', helmet: 'none', weaponR: 'none', weaponL: 'none',
-    backProp: 'none', chestArmor: 'none', mount: 'none', siege: 'cannon', attackMotion: 'rifleFire', tagHeight: 2.4,
+    kind: 'siege', displayName: 'Şahi Topu', weaponR: 'none', weaponL: 'none',
+    backProp: 'none', mount: 'none', siege: 'cannon', attackMotion: 'rifleFire', tagHeight: 2.4,
   },
   trebuchet: {
-    kind: 'siege', displayName: 'Trabüşe', helmet: 'none', weaponR: 'none', weaponL: 'none',
-    backProp: 'none', chestArmor: 'none', mount: 'none', siege: 'trebuchet', attackMotion: 'slash', tagHeight: 5.6,
+    kind: 'siege', displayName: 'Trabüşe', weaponR: 'none', weaponL: 'none',
+    backProp: 'none', mount: 'none', siege: 'trebuchet', attackMotion: 'slash', tagHeight: 5.6,
   },
   poyraz_alp: {
-    kind: 'mounted', displayName: 'Poyraz Alp', helmet: 'kalpak', weaponR: 'scimitar', weaponL: 'bow',
-    backProp: 'cape', chestArmor: 'plate', mount: 'armored_horse', siege: 'none', attackMotion: 'rideBow', armoredTier: 3, tagHeight: 2.88,
+    kind: 'mounted', displayName: 'Poyraz Alp', weaponR: 'none', weaponL: 'bow',
+    backProp: 'quiver', mount: 'armored_horse', siege: 'none', attackMotion: 'rideBow', tagHeight: 2.88,
   },
   poyraz_alp_foot: {
-    kind: 'human', displayName: 'Poyraz Alp', helmet: 'kalpak', weaponR: 'scimitar', weaponL: 'bow',
-    backProp: 'cape', chestArmor: 'plate', mount: 'none', siege: 'none', attackMotion: 'bowDraw', armoredTier: 3, tagHeight: 2.25,
+    kind: 'human', displayName: 'Poyraz Alp', weaponR: 'sword', weaponL: 'none',
+    backProp: 'none', mount: 'none', siege: 'none', attackMotion: 'slash', tagHeight: 2.25,
   },
   tokatci: {
-    kind: 'human', displayName: 'Tokatçı', helmet: 'none', weaponR: 'none', weaponL: 'none',
-    backProp: 'none', chestArmor: 'none', mount: 'none', siege: 'none', attackMotion: 'slapStrike', armoredTier: 0, tagHeight: 2.15,
+    kind: 'human', displayName: 'Tokatçı', weaponR: 'none', weaponL: 'none',
+    backProp: 'none', mount: 'none', siege: 'none', attackMotion: 'slapStrike', tagHeight: 2.15,
   },
   piyade: {
-    kind: 'human', displayName: 'Piyade', helmet: 'modern_helm', weaponR: 'rifle', weaponL: 'none',
-    backProp: 'backpack', chestArmor: 'tactical', mount: 'none', siege: 'none', attackMotion: 'rifleFire', modernMilitary: true, tagHeight: 2.12,
+    kind: 'human', displayName: 'Piyade', weaponR: 'rifle', weaponL: 'none',
+    backProp: 'backpack', mount: 'none', siege: 'none', attackMotion: 'rifleFire', tagHeight: 2.12,
   },
   makineli_tufekci: {
-    kind: 'human', displayName: 'Makineli Tüfekçi', helmet: 'modern_helm', weaponR: 'mg', weaponL: 'none',
-    backProp: 'backpack', chestArmor: 'tactical', mount: 'none', siege: 'none', attackMotion: 'mgFire', modernMilitary: true, tagHeight: 2.14,
+    kind: 'human', displayName: 'Makineli Tüfekçi', weaponR: 'mg', weaponL: 'none',
+    backProp: 'backpack', mount: 'none', siege: 'none', attackMotion: 'mgFire', tagHeight: 2.14,
   },
 };
 
-export function getUnitVisualSpec(type: UnitTypeId): UnitVisualSpec {
+// Keep stable references so a change of unit type or allegiance can invalidate a live actor.
+const SARACEN_GEAR: Partial<Record<UnitTypeId, UnitVisualSpec>> = {
+  militia: { ...UNIT_SPECS.militia, weaponR: 'sword' },
+  two_handed_swordsman: { ...UNIT_SPECS.two_handed_swordsman, weaponR: 'scimitar' },
+  scout_cavalry: { ...UNIT_SPECS.scout_cavalry, weaponL: 'round_shield' },
+  elite_skirmisher: { ...UNIT_SPECS.elite_skirmisher, weaponL: 'round_shield' },
+};
+for (const type of ['man_at_arms', 'long_swordsman', 'champion', 'light_cavalry', 'knight', 'cavalier'] as const) {
+  SARACEN_GEAR[type] = { ...UNIT_SPECS[type], weaponR: 'scimitar', weaponL: 'round_shield' };
+}
+
+export function getUnitVisualSpec(type: UnitTypeId, civ?: CivId): UnitVisualSpec {
+  if (civ === 'saracens') return SARACEN_GEAR[type] ?? UNIT_SPECS[type];
   return UNIT_SPECS[type] ?? DEFAULT_SPEC;
 }
 
@@ -310,142 +314,10 @@ export function buildCombatPerson(u: UnitEntity, player: PlayerState | undefined
   }
   if (u.npc?.role === 'stroller' || u.type === 'civilian') return passerBy('cadde', u.id, 'mixed');
 
-  const spec = getUnitVisualSpec(u.type);
-  const base = passerBy(`unit_${u.type}`, u.id, 'men');
-  const wear = (base.look.wear ?? []).filter((w) => !w.startsWith('cap_') && !w.endsWith('glasses'));
-
-  // Modern Turkish infantry (Piyade / Makineli Tüfekçi)
-  if (spec.modernMilitary) {
-    const olive = mixHex(0x3a4a36, teamCol, 0.14);
-    const darkOlive = 0x2a3428;
-    return {
-      ...base,
-      name: spec.displayName,
-      look: {
-        ...base.look,
-        outfit: 'm_jacket',
-        hair: 'm_crop',
-        wear,
-        top: { color: olive, pattern: 4, scale: 1.6, second: darkOlive, strength: 0.45, gloss: 0.06 },
-        top2: { color: 0x2c342a, gloss: 0.06 },
-        bottom: { color: darkOlive, pattern: 4, scale: 1.8, second: 0x3f4a38, strength: 0.35, gloss: 0.06 },
-        shoes: { color: 0x1b1a18, gloss: 0.25 },
-        extra: { color: teamCol, gloss: 0.12 },
-      },
-    };
-  }
-
-  // Monk: long team-colored robe
-  if (u.type === 'monk') {
-    return {
-      ...base,
-      name: spec.displayName,
-      look: {
-        ...base.look,
-        outfit: 'h_jacket',
-        hair: 'm_bald',
-        wear: [...wear, 'be_full'],
-        top: { color: mixHex(teamCol, 0x3b2c20, 0.45), pattern: 0, gloss: 0.08 },
-        top2: { color: 0xe8d5a8, gloss: 0.1 },
-        bottom: { color: mixHex(teamCol, 0x261c14, 0.55), gloss: 0.06 },
-        shoes: { color: 0x322218, gloss: 0.2 },
-      },
-    };
-  }
-
-  // Tokatçı: brawny leather-vested Anatolian brawler
-  if (u.type === 'tokatci') {
-    return {
-      ...base,
-      name: spec.displayName,
-      look: {
-        ...base.look,
-        size: 1.12,
-        outfit: 'h_vest',
-        wear: [...wear, 'mo_full'],
-        top: { color: mixHex(0x6b3a24, teamCol, 0.35), pattern: 11, gloss: 0.24 },
-        top2: { color: 0xebe3d2, gloss: 0.06 },
-        bottom: { color: 0x2b2926, gloss: 0.08 },
-        shoes: { color: 0x281a12, gloss: 0.3 },
-      },
-    };
-  }
-
-  // Poyraz Alp: ornate Turkish warrior hero
-  if (u.type === 'poyraz_alp' || u.type === 'poyraz_alp_foot') {
-    return {
-      ...base,
-      name: spec.displayName,
-      look: {
-        ...base.look,
-        size: 1.08,
-        outfit: 'm_jacket',
-        hair: 'm_short',
-        wear: [...wear, 'mo_full'],
-        top: { color: mixHex(0x9e1f24, teamCol, 0.35), pattern: 0, gloss: 0.32 },
-        top2: { color: 0xd4af37, gloss: 0.72 },
-        bottom: { color: 0x292522, gloss: 0.14 },
-        shoes: { color: 0x2c1a10, gloss: 0.45 },
-      },
-    };
-  }
-
-  // Medieval military units: scale outfit & steel sheen by armorTier + vivid player team color!
-  const tier = spec.armoredTier ?? 1;
-  const steelCol = tier >= 3 ? 0xcad2dc : tier === 2 ? 0x9aa4b0 : 0x6f7882;
-  let outfit = 'm_jacket';
-  let top: Cloth;
-  let top2: Cloth;
-  let bottom: Cloth;
-  let shoes: Cloth;
-
-  if (tier === 0) {
-    // Light levy / archer / skirmisher: team tunic + leather/cloth trousers
-    outfit = spec.weaponL === 'bow' || spec.weaponL === 'longbow' ? 'm_hoodie' : 'm_vest';
-    top = { color: mixHex(teamCol, 0x5c4a38, 0.22), pattern: 0, gloss: 0.1 };
-    top2 = { color: 0xd8ccb4, gloss: 0.08 };
-    bottom = { color: 0x3b352e, pattern: 0, gloss: 0.08 };
-    shoes = { color: 0x3a2618, gloss: 0.25 };
-  } else if (tier === 1) {
-    // Chainmail + team surcoat
-    outfit = 'm_vest';
-    top = { color: teamCol, pattern: 1, scale: 2.2, second: steelCol, strength: 0.35, gloss: 0.25 };
-    top2 = { color: steelCol, pattern: 1, gloss: 0.55 };
-    bottom = { color: 0x3a3e46, gloss: 0.18 };
-    shoes = { color: 0x2a1f18, gloss: 0.35 };
-  } else if (tier === 2) {
-    // Heavy steel plate + team tabard
-    outfit = 'm_jacket';
-    top = { color: mixHex(steelCol, teamCol, 0.48), pattern: 0, gloss: 0.62 };
-    top2 = { color: teamCol, gloss: 0.22 };
-    bottom = { color: mixHex(steelCol, 0x2a2f36, 0.35), gloss: 0.52 };
-    shoes = { color: 0x454c54, gloss: 0.65 };
-  } else {
-    // Elite champion / heavy knight / elite mameluke: bright polished steel + rich team color + gold trim
-    outfit = 'm_jacket';
-    top = { color: mixHex(steelCol, teamCol, 0.42), pattern: 0, gloss: 0.78 };
-    top2 = { color: 0xd9b648, gloss: 0.8 };
-    bottom = { color: mixHex(steelCol, 0x242830, 0.28), gloss: 0.68 };
-    shoes = { color: 0x525a64, gloss: 0.78 };
-  }
-
-  // Hide hair under closed helmets so hair never pokes through steel
-  const hasHelm = spec.helmet !== 'none';
-  return {
-    ...base,
-    name: spec.displayName,
-    look: {
-      ...base.look,
-      outfit,
-      hair: hasHelm ? 'm_bald' : base.look.hair,
-      wear,
-      top,
-      top2,
-      bottom,
-      shoes,
-      extra: { color: teamCol, gloss: 0.25 },
-    },
-  };
+  const spec = getUnitVisualSpec(u.type, player?.civ);
+  const base = person(`unit_${u.id}`, false, u.type === 'monk' ? 60 : 24 + (u.id % 19), 'citizen', spec.displayName);
+  if (spec.kind === 'siege' || spec.kind === 'cart') return base;
+  return { ...base, look: soldierLook(base.look, u, player, teamCol, spec.kind === 'mounted') };
 }
 
 export interface ProjectilePose3D {

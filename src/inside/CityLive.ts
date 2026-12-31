@@ -316,6 +316,18 @@ export class CityLive {
     this.trackedMyProj.clear();
   }
 
+  private unitActor(u: UnitEntity, spec: UnitVisualSpec): Actor {
+    const actor = new Actor(buildCombatPerson(u, this.engine.players[u.ownerId]), this.wardrobe, false);
+    switch (spec.attackMotion) {
+      case 'rifleFire': case 'mgFire': case 'crossbowAim': actor.carry = 'longarm'; break;
+      case 'staffCast': case 'thrust': actor.carry = 'pole'; break;
+      case 'bowDraw': actor.carry = 'bow'; break;
+      case 'slash': actor.carry = 'blade'; break;
+      case 'javelinThrow': actor.carry = 'javelin'; break;
+    }
+    return actor;
+  }
+
   /** Binds direct FPS/TPS control to ANY living friendly villager or soldier (human or mounted). */
   bindUnit(id: number | null, snapToUnit = false): void {
     this.releaseControl();
@@ -347,13 +359,23 @@ export class CityLive {
       return;
     }
 
-    const owner = this.engine.players[u.ownerId];
-    const spec = getUnitVisualSpec(u.type);
-    const resolved = this.engine.getResolvedUnitStats(u.ownerId, u.type);
-    const def = UNITS[u.type];
-
     this.unitId = id;
     this.engine.directControlUnitId = id;
+    this.equipControlledUnit(u, snapToUnit);
+    this.npcs.delete(id);
+
+    // Release any prior RTS movement/combat order so the player drives this unit directly
+    u.order = { type: 'idle' };
+    u.path = [];
+    u.pathIndex = 0;
+    u.visit = undefined;
+  }
+
+  private equipControlledUnit(u: UnitEntity, snapToUnit: boolean): void {
+    const owner = this.engine.players[u.ownerId];
+    const spec = getUnitVisualSpec(u.type, owner?.civ);
+    const resolved = this.engine.getResolvedUnitStats(u.ownerId, u.type);
+    const def = UNITS[u.type];
     this.controlRole = u.type === 'villager' ? 'villager' : 'soldier';
     this.meSpec = spec;
     this.meUnitType = u.type;
@@ -374,8 +396,7 @@ export class CityLive {
     const prevX = this.me.x;
     const prevY = this.me.y;
     const prevYaw = this.me.yaw;
-    const person = buildCombatPerson(u, owner);
-    const actor = new Actor(person, this.wardrobe, false);
+    const actor = this.unitActor(u, spec);
     actor.own = true;
 
     if (snapToUnit && u.garrisonedInId === null) {
@@ -398,13 +419,6 @@ export class CityLive {
     }
     actor.snap();
     this.me = actor;
-    this.npcs.delete(id);
-
-    // Release any prior RTS movement/combat order so the player drives this unit directly
-    u.order = { type: 'idle' };
-    u.path = [];
-    u.pathIndex = 0;
-    u.visit = undefined;
   }
 
   /** Cycles direct FPS control to the next alive friendly soldier (Tab) — or villager if no soldiers exist. */
@@ -568,6 +582,8 @@ export class CityLive {
       this.meMoveSpeed = 0;
       return;
     }
+    const controlled = this.unitId !== null && this.engine.units.get(this.unitId);
+    if (controlled && controlled.type !== this.meUnitType) this.equipControlledUnit(controlled, false);
     this.meAttackAge += dt;
     const spec = this.meSpec;
     const isMounted = spec.kind === 'mounted';
@@ -1065,36 +1081,19 @@ export class CityLive {
     const skel = actor.body.skeleton;
     const pos = actor.body.pos;
     const yaw = actor.yaw;
+    if (actor.body.look.uniform) actor.body.armorFlash = flash;
 
-    // 1. Helmet on HEAD bone
-    if (spec.helmet !== 'none') {
-      combat.items.push({
-        mesh: spec.helmet,
-        model: skel.hold(B.HEAD, [0, 0, 0], I3, pos, yaw, 1),
-        teamColor,
-        flash,
-      });
-    }
-
-    // 2. Chest armor & back prop on CHEST bone
-    if (spec.chestArmor !== 'none') {
-      combat.items.push({
-        mesh: spec.chestArmor,
-        model: skel.hold(B.CHEST, [0, 0, 0], I3, pos, yaw, 1),
-        teamColor,
-        flash,
-      });
-    }
+    // Rigid equipment only. Clothing and armor follow the actor's skinned pose.
     if (spec.backProp !== 'none') {
       combat.items.push({
         mesh: spec.backProp,
-        model: skel.hold(B.CHEST, [0, 0, 0], I3, pos, yaw, 1),
+        model: skel.hold(B.CHEST, [-0.03, 0, 0], I3, pos, yaw, skel.size),
         teamColor,
         flash,
       });
     }
 
-    // 3. Right-hand weapon (or pickaxe when a villager is working/fighting)
+    // Right-hand weapon (or pickaxe when a villager is working/fighting)
     const weaponR: CombatMeshId | 'none' =
       spec.weaponR !== 'none' ? spec.weaponR : isWorkingOrFighting ? 'pickaxe' : 'none';
     if (weaponR !== 'none') {
@@ -1106,7 +1105,7 @@ export class CityLive {
       });
     }
 
-    // 4. Left-hand bow or shield
+    // Left-hand bow or shield
     if (spec.weaponL === 'bow' || spec.weaponL === 'longbow') {
       combat.items.push({
         mesh: spec.weaponL,
@@ -1132,7 +1131,7 @@ export class CityLive {
       });
     }
 
-    // 5. Articulated 3D Horse or Camel underneath mounted riders!
+    // Articulated 3D Horse or Camel underneath mounted riders!
     if (spec.kind === 'mounted' && spec.mount !== 'none') {
       this.pushMountMeshes(pos, yaw, spec, teamColor, flash, stridePhase, speed);
     }
@@ -1392,7 +1391,7 @@ export class CityLive {
       const isHostile = Boolean(owner && owner.team !== humanTeam);
       if (isHostile && d2 <= 95 * 95) hostileCount++;
 
-      const spec = getUnitVisualSpec(u.type);
+      const spec = getUnitVisualSpec(u.type, owner?.civ);
       const isCombat = isHostile || (u.type !== 'civilian' && u.type !== 'villager' && !u.npc);
       const limit2 = isCombat ? combatMaxD2 : civMaxD2;
       if (d2 > limit2) continue;
@@ -1418,9 +1417,10 @@ export class CityLive {
       const { u, spec, mx, my, d2, isHostile } = humanCands[i];
       activeHumanIds.add(u.id);
       let rec = this.npcs.get(u.id);
-      if (!rec) {
+      // Promotions, dismounting and conversions can all keep the same entity ID.
+      if (!rec || rec.spec !== spec || rec.ownerId !== u.ownerId) {
         const owner = this.engine.players[u.ownerId];
-        const actor = new Actor(buildCombatPerson(u, owner), this.wardrobe, false);
+        const actor = this.unitActor(u, spec);
         actor.x = mx;
         actor.y = my;
         actor.z = cityGroundZ(mx, my, stream);
@@ -1549,7 +1549,7 @@ export class CityLive {
       a.act(t, dt);
       fillOutdoorProbe(a.body.probe, atmo.skyTop, atmo.skyHor, atmo.groundAmb, atmo.night, a.x, a.y, lamps);
 
-      // Attach 3D weapons, shields, helmets, armor, and mounts!
+      // Attach weapons, shields and mounts to the posed soldier.
       const drawingBow = isAttacking && (spec.attackMotion === 'bowDraw' || spec.attackMotion === 'rideBow') && atkPhase < 0.62;
       this.pushUnitGear(a, spec, rec.teamColor, rec.hitFlash, isWorking || (isAttacking && u.type === 'villager'), drawingBow, rec.stridePhase, spd);
 

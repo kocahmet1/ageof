@@ -2,9 +2,11 @@
 import { unpack, type GL } from './gl';
 import { P, Skeleton, readRest, type Pose, type Rest } from './Skeleton';
 import type { V3 } from './math';
+import type { Uniform } from './SoldierLook';
+import { makeUniform, STRIDE } from './UniformMesh';
 
 export type BodyKind = 'man' | 'woman' | 'child';
-/** pattern: 0 plain, 1 knit, 2 denim, 3 stripes, 4 checks, 5 flowers, 6 corduroy, 7 safety vest, 8 patterned knit, 9 dots, 10 team shirt, 11 leather, 12 hoops */
+/** pattern: 0 plain, 1 knit, 2 denim, 3 stripes, 4 checks, 5 flowers, 6 corduroy, 7 safety vest, 8 patterned knit, 9 dots, 10 team shirt, 11 leather, 12 hoops, 13 quilt, 14 mail, 15 lamellar, 16 metal, 17 camouflage */
 export interface Cloth { color: number; pattern?: number; scale?: number; gloss?: number; second?: number; strength?: number; buttons?: boolean }
 export interface Look {
   body: BodyKind;
@@ -12,6 +14,7 @@ export interface Look {
   /** Children's heads are big for their bodies, more so the smaller they are. */
   headScale?: number;
   outfit: string;
+  uniform?: Uniform;
   head: string;
   hair?: string;
   wear?: string[];
@@ -28,7 +31,6 @@ export interface Look {
 }
 
 interface MeshRef { type: BodyKind; vao: WebGLVertexArrayObject; count: number }
-const STRIDE = 24;
 
 export const rgb = (c: number): [number, number, number] => {
   const f = (v: number) => { const s = v / 255; return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; };
@@ -36,29 +38,47 @@ export const rgb = (c: number): [number, number, number] => {
 };
 
 export class Wardrobe {
+  private gl!: GL;
   private readonly meshes = new Map<string, MeshRef>();
   readonly rest = {} as Record<BodyKind, Rest>;
 
   static async load(gl: GL, url: string): Promise<Wardrobe> {
     const w = new Wardrobe();
+    w.gl = gl;
     const buf = await unpack(url), n = new DataView(buf).getUint32(0, true);
     const head = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, n))) as { rest: Record<BodyKind, number[]>; mesh: Record<string, [BodyKind, number, number, number, number]> };
     for (const k of Object.keys(head.rest) as BodyKind[]) w.rest[k] = readRest(head.rest[k]);
     const base = 4 + n;
     for (const [name, [type, vo, vc, io, ic]] of Object.entries(head.mesh)) {
-      const vao = gl.createVertexArray()!, vb = gl.createBuffer(), ib = gl.createBuffer();
-      gl.bindVertexArray(vao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, vb);
-      gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(buf, base + vo, vc * STRIDE), gl.STATIC_DRAW);
-      const at = (i: number, size: number, type: number, normal: boolean, off: number) => { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, size, type, normal, STRIDE, off); };
-      at(0, 3, gl.SHORT, false, 0); at(1, 2, gl.UNSIGNED_BYTE, false, 6); at(2, 3, gl.BYTE, true, 8); at(3, 2, gl.SHORT, false, 12);
-      gl.enableVertexAttribArray(4); gl.vertexAttribIPointer(4, 4, gl.UNSIGNED_BYTE, STRIDE, 16); at(5, 4, gl.UNSIGNED_BYTE, true, 20);
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
-      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint8Array(buf, base + io, ic * 2), gl.STATIC_DRAW);
-      gl.bindVertexArray(null);
-      w.meshes.set(name, { type, vao, count: ic });
+      w.upload(name, type, new Uint8Array(buf, base + vo, vc * STRIDE), new Uint8Array(buf, base + io, ic * 2));
     }
     return w;
+  }
+
+  private upload(name: string, type: BodyKind, vertices: Uint8Array, indices: Uint8Array): MeshRef {
+    const gl = this.gl;
+    const vao = gl.createVertexArray()!, vb = gl.createBuffer(), ib = gl.createBuffer();
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+    gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
+    const at = (i: number, size: number, type: number, normal: boolean, off: number) => { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, size, type, normal, STRIDE, off); };
+    at(0, 3, gl.SHORT, false, 0); at(1, 2, gl.UNSIGNED_BYTE, false, 6); at(2, 3, gl.BYTE, true, 8); at(3, 2, gl.SHORT, false, 12);
+    gl.enableVertexAttribArray(4); gl.vertexAttribIPointer(4, 4, gl.UNSIGNED_BYTE, STRIDE, 16); at(5, 4, gl.UNSIGNED_BYTE, true, 20);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+    const mesh = { type, vao, count: indices.byteLength / 2 };
+    this.meshes.set(name, mesh);
+    return mesh;
+  }
+
+  /** One vertex buffer per cut and level of detail, shared across players and poses. */
+  uniform(kit: Uniform, distant: boolean): MeshRef {
+    const key = JSON.stringify(kit) + (distant ? '.1' : '');
+    const existing = this.meshes.get(key);
+    if (existing) return existing;
+    const { vertices, indices } = makeUniform(kit, this.rest.man, distant);
+    return this.upload(key, 'man', vertices, new Uint8Array(indices.buffer));
   }
 
   get(name: string): MeshRef | undefined { return this.meshes.get(name); }
@@ -84,6 +104,7 @@ export class Body {
   smile = 0;
   tired = 0;
   fade = 1;
+  armorFlash = 0;
 
   constructor(w: Wardrobe, readonly look: Look) {
     const rest = w.rest[look.body];
@@ -101,7 +122,7 @@ export class Body {
     this.pal.set(rgb(look.eyes), 6);
     set(5, look.top, 0x888888); set(6, look.top2, 0xe8e6e0); set(7, look.bottom, 0x333944); set(8, look.shoes, 0x2b2320);
     set(9, { color: look.shoes.second ?? 0x1c1a18, gloss: 0.15 }, 0); set(10, look.scarf, 0xc9b8a2); set(11, look.cap, 0x55504a); set(12, look.extra, 0x2b2b2e);
-    set(13, { color: look.trim ?? 0x2a2622, gloss: 0.7 }, 0); set(14, { color: 0x3a2416, gloss: 0.4, pattern: 11 }, 0);
+    set(13, { color: look.trim ?? 0x2a2622, gloss: 0.7, pattern: look.uniform ? 16 : 0 }, 0); set(14, { color: 0x3a2416, gloss: 0.4, pattern: 11 }, 0);
     this.pat[4 * 4 + 3] = look.grey ?? 0;
     const hc = rgb(look.hairColor);
     this.hair = [Math.sqrt(hc[0]), Math.sqrt(hc[1]), Math.sqrt(hc[2])];
@@ -113,6 +134,10 @@ export class Body {
     // hair that would stick out through a cap stays under it
     const capped = (this.look.wear ?? []).some((n) => n.startsWith('cap_') && !without.includes(n)), hair = capped && this.look.body === 'man' && w.has('m_bald') ? 'm_bald' : this.look.hair;
     const names = [this.look.outfit, this.look.head, hair, ...(this.look.wear ?? [])].filter((n): n is string => Boolean(n) && !without.includes(n!));
+    if (this.look.uniform) {
+      this.parts.push(w.uniform(this.look.uniform, false));
+      this.light.push(w.uniform(this.look.uniform, true));
+    }
     for (const n of names) {
       const m = w.get(n);
       if (!m) continue;
@@ -122,6 +147,7 @@ export class Body {
   }
 
   apply(p: Pose): void {
+    this.armorFlash = 0;
     this.skeleton.solve(p, this.pos, this.yaw);
     this.blink = p[P.BLINK]; this.jaw = p[P.JAW]; this.smile = p[P.SMILE]; this.gaze[0] = p[P.GAZE]; this.gaze[1] = p[P.GAZE + 1];
   }
