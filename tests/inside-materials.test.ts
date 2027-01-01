@@ -93,12 +93,13 @@ describe('street-level graphics', () => {
     const light = computeTownAtmosphere(11, 0);
     city.drive(1, 0, false, .05);
     expect(city.workerTile()).toEqual([worker.x, worker.y]);
+    const enemyHpBefore = enemy.hp;
     enemy.x = worker.x + 1;
     enemy.y = worker.y;
     city.update(1, .05, light, true);
     expect(stage.people).not.toContain(city.me.body);
     expect(city.selfDefend(enemy.id)).toBe(true);
-    expect(worker.order).toMatchObject({ type: 'attack_unit', targetEntityId: enemy.id });
+    expect(enemy.hp).toBeLessThan(enemyHpBefore);
     city.update(1.05, .05, light, false);
     expect(stage.people).toContain(city.me.body);
     expect(city.me.motion).toBe('toolSwing');

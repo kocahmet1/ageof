@@ -58,6 +58,16 @@ export interface PlayerScoreBreakdown {
   total: number;
 }
 
+export interface DirectFpsActionResult {
+  fired: boolean;
+  kind: 'ranged' | 'melee' | 'heal' | 'none';
+  hit: boolean;
+  killed: boolean;
+  damage: number;
+  cooldown: number;
+  targetId: number | null;
+}
+
 export interface IGameEngine {
   readonly config: MatchConfig;
   readonly mapWidth: number;
@@ -85,12 +95,23 @@ export interface IGameEngine {
   gameSpeed: number;
   winnerTeam: number | null;
   victoryReason: string | null;
+  /** Unit ID currently under direct manual FPS control (pauses autonomous RTS AI for that unit only). */
+  directControlUnitId: number | null;
 
   /** Advance simulation by one fixed tick (SIM_DT) */
   step(): void;
 
   /** Issue a player or AI command */
   issueCommand(cmd: GameCommand): boolean;
+
+  /** Execute a player-aimed FPS ranged shot, melee strike, or monk heal directly in the live simulation. */
+  performDirectFpsAttack(
+    unitId: number,
+    aimTileX: number,
+    aimTileY: number,
+    targetEntityId: number | null,
+    targetKind: 'unit' | 'building' | 'ground',
+  ): DirectFpsActionResult;
 
   /** Drain sound events produced since last call */
   drainSoundEvents(): SoundEvent[];

@@ -24,7 +24,7 @@ export interface Moment {
   turning?: number;
   talking?: boolean;
   /** Which hand carries something while walking. */
-  carry?: 'tray' | 'bag' | 'bags' | 'box' | null;
+  carry?: 'tray' | 'bag' | 'bags' | 'box' | 'longarm' | 'pole' | 'bow' | 'blade' | 'javelin' | null;
   /** Optional 0..1 combat attack cycle phase synced to RTS attack cooldown. */
   phase?: number;
   /** Optional saddle height offset for mounted riders (horse vs camel). */
@@ -105,7 +105,26 @@ function standing(p: Pose, m: Moment): void {
     hand(p, s, h);
   }
 }
-export const idle: Motion = (p, m) => { standing(p, m); alive(p, m); return 0; };
+/** Keep long weapons clear of the ground between attacks. Use the same grips on the march. */
+function carryWeapon(p: Pose, m: Moment): void {
+  const z = m.rest.shoulderZ + p[P.HIP + 2];
+  if (m.carry === 'longarm') {
+    hand(p, -1, { at: [.235, -.188, z - .21], elbow: [-.65, -1, -.7],
+      fingers: [.74, .65, -.22], palm: [-.65, .74, 0], curl: .92, thumb: .82 });
+    hand(p, 1, { at: [.465, .02, z - .295], elbow: [-.2, .95, -.85],
+      fingers: [.9, -.32, .12], palm: [0, .12, .99], curl: .75, thumb: .6 });
+  } else if (m.carry === 'bow') {
+    hand(p, 1, { at: [.264, .277, z - .24], elbow: [-.47, 1, -.55],
+      fingers: [.97, .04, -.19], palm: [.04, -.96, -.25], curl: .9, thumb: .78 });
+  } else if (m.carry === 'blade' || m.carry === 'pole' || m.carry === 'javelin') {
+    const blade = m.carry === 'blade', thrower = m.carry === 'javelin';
+    hand(p, -1, { at: [.25, -.285, z - .27], elbow: [-.45, -1, -.55],
+      fingers: [1, .04, blade ? -.54 : -.13], palm: [-.04, .96, .18], curl: .92, thumb: .82 });
+    if (thrower || blade) hand(p, 1, { at: [.25, .29, z - .29], elbow: [-.45, 1, -.55],
+      fingers: [.94, -.32, -.05], palm: [-.32, -.94, 0], curl: .84, thumb: .8 });
+  }
+}
+export const idle: Motion = (p, m) => { standing(p, m); carryWeapon(p, m); alive(p, m); return 0; };
 
 interface Gait { phase: number; stride: number; stance: number; run: number; scale: number }
 
@@ -166,6 +185,7 @@ export const walk: Motion = (p, m) => {
     hand(p, s, { at: [wristX, s * width + p[P.HIP + 1], wristZ], elbow: [-1, s * 0.30, -0.25],
       fingers: [Math.sin(fore), -s * 0.08, -Math.cos(fore)], palm: [0.08, -s, 0], curl: 0.38 + 0.34 * run, thumb: 0.30 + 0.24 * run });
   }
+  carryWeapon(p, m);
   if (m.carry === 'tray') carryTray(p, m); else if (m.carry === 'box') carryBox(p, m);
   else if (m.carry === 'bag' || m.carry === 'bags') for (const s of m.carry === 'bag' ? [-1] : [1, -1]) { const h = hanging(m, s, 0.05 * Math.sin(ph * PI2)); h.curl = 0.95; h.thumb = 0.8; h.fingers = [0.05, -s * 0.05, -1]; hand(p, s, h); }
   alive(p, m);

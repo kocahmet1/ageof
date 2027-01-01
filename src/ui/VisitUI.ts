@@ -5,6 +5,7 @@ import type { IPixiRenderer } from '../render/RendererContract';
 import { findPlace, placesOf, type PlaceKind, type TownPlace } from '../town/Places';
 import type { InsideView } from '../inside/Inside';
 import { workerPerson } from '../inside/Folk';
+import { getUnitVisualSpec } from '../inside/combatProfiles';
 import { graphics } from '../render/GraphicsSettings';
 import { hourAt, nightAt } from '../sim/DayCycle';
 
@@ -12,6 +13,14 @@ const ICON: Record<PlaceKind, string> = { ev: '🏠', kahve: '☕', kafe: '🧁'
 const TO: Record<PlaceKind, string> = { ev: 'eve', kahve: 'kıraathaneye', kafe: 'kafeye', bakkal: 'bakkala', firin: 'fırına', manav: 'manava', bahce: 'çay bahçesine', pazar: 'pazara', saha: 'basketbol sahasına', halisaha: 'halı sahaya' };
 /** Close enough to see his face on the way. */
 const FOLLOW_ZOOM = 2.4;
+
+function isControllableFpsUnit(u: UnitEntity, humanId: number): boolean {
+  if (u.ownerId !== humanId || u.hp <= 0 || u.garrisonedInId !== null || u.npc || u.type === 'civilian' || u.visit?.inside) {
+    return false;
+  }
+  const spec = getUnitVisualSpec(u.type);
+  return spec.kind === 'human' || spec.kind === 'mounted';
+}
 
 export class VisitUI {
   private readonly card = document.createElement('div');
@@ -35,8 +44,8 @@ export class VisitUI {
     this.card.className = 'visit-card'; this.chip.className = 'visit-chip';
     this.streetBtn.type = 'button';
     this.streetBtn.className = 'visit-street';
-    this.streetBtn.textContent = '🚶 3D Sokak (Z)';
-    this.streetBtn.title = 'Şehri 3D sokak görünümünde gez (WASD + Fare) — veya haritada tekerlekle yakınlaş';
+    this.streetBtn.textContent = '🚶 3D Sokak / FPS (Z)';
+    this.streetBtn.title = 'Şehri 3D FPS/sokak görünümünde gez veya seçili askeri doğrudan kontrol et (WASD + Fare)';
     this.streetBtn.addEventListener('click', () => { this.sound.play({ sound: 'ui_click' }); this.enterCityAtCamera(); });
     ui.append(this.card, this.chip, this.streetBtn);
     for (const el of [this.card, this.chip, this.streetBtn]) for (const e of ['pointerdown', 'pointerup', 'click', 'contextmenu', 'wheel'] as const) el.addEventListener(e, (ev) => { ev.stopPropagation(); if (e === 'contextmenu') ev.preventDefault(); });
@@ -133,7 +142,7 @@ export class VisitUI {
     }
   }
 
-  /** Drops directly into the continuous 3D city at (tileX, tileY), optionally driving a specific villager. */
+  /** Drops directly into the continuous 3D city at (tileX, tileY), driving a selected villager or soldier. */
   async enterCity(tileX: number, tileY: number, unitId: number | null, fromIso = true): Promise<boolean> {
     const { engine, renderer } = this.now();
     if (!engine || !renderer || !engine.config.townOrigin || this.inside || this.entering) return false;
@@ -161,12 +170,13 @@ export class VisitUI {
     let unitId: number | null = null;
     let tx = origin.x + 68;
     let ty = origin.y + 68;
-    if (ids.length === 1) {
-      const u = engine.units.get(ids[0]);
-      if (u && u.ownerId === engine.humanPlayerId && u.type === 'villager' && u.hp > 0 && u.garrisonedInId === null && !u.visit?.inside) {
+    for (const id of ids) {
+      const u = engine.units.get(id);
+      if (u && isControllableFpsUnit(u, engine.humanPlayerId)) {
         unitId = u.id;
         tx = u.x;
         ty = u.y;
+        break;
       }
     }
     if (unitId === null) {
@@ -180,10 +190,10 @@ export class VisitUI {
         tx = vp.centerTileX;
         ty = vp.centerTileY;
       }
-      // Bind to a nearby living villager if one is close to the camera center
+      // Bind to a nearby living controllable soldier or villager near the camera center
       let bestDist = 7.5;
       for (const u of engine.units.values()) {
-        if (u.ownerId !== engine.humanPlayerId || u.type !== 'villager' || u.hp <= 0 || u.garrisonedInId !== null || u.visit?.inside) continue;
+        if (!isControllableFpsUnit(u, engine.humanPlayerId)) continue;
         const d = Math.hypot(u.x - tx, u.y - ty);
         if (d < bestDist) {
           bestDist = d;
@@ -235,8 +245,26 @@ export class VisitUI {
     const ids = renderer.getSelectedIds(), me = engine.humanPlayerId, turkish = engine.players[me]?.civ === 'turkiye', only = ids.length === 1 ? ids[0] : -1;
     const b = only >= 0 ? engine.buildings.get(only) : undefined, u = only >= 0 ? engine.units.get(only) : undefined;
     if (this.popup && this.popup.worker === null && ids.length) { this.popup = null; }
-    const own = b && b.ownerId === me ? placesOf(b) : [], worker = u && u.ownerId === me && u.type === 'villager' && turkish ? u : undefined, mode = renderer.getMode().kind === 'normal';
-    const state = this.picking ? `pick${this.picking.id}` : this.popup ? `pop${this.popup.places.map((p) => p.id).join()}|${this.popup.worker}|${this.popup.x}` : !mode ? '' : own.length ? `b${b!.id}` : worker ? `w${worker.id}|${worker.visit?.place}|${worker.visit?.inside}` : '';
+    const own = b && b.ownerId === me ? placesOf(b) : [];
+    const worker = u && u.ownerId === me && u.type === 'villager' && turkish ? u : undefined;
+    const soldier =
+      u && !worker && engine.config.townOrigin && isControllableFpsUnit(u, me)
+        ? u
+        : undefined;
+    const mode = renderer.getMode().kind === 'normal';
+    const state = this.picking
+      ? `pick${this.picking.id}`
+      : this.popup
+        ? `pop${this.popup.places.map((p) => p.id).join()}|${this.popup.worker}|${this.popup.x}`
+        : !mode
+          ? ''
+          : own.length
+            ? `b${b!.id}`
+            : worker
+              ? `w${worker.id}|${worker.visit?.place}|${worker.visit?.inside}`
+              : soldier
+                ? `s${soldier.id}|${soldier.type}`
+                : '';
     if (state === this.state) return;
     this.state = state; this.card.replaceChildren(); this.card.classList.toggle('on', state !== ''); this.card.classList.toggle('at', false); this.card.style.left = this.card.style.top = '';
     if (!state) return;
@@ -267,6 +295,17 @@ export class VisitUI {
         r.append(this.button('🏠 Eve git', () => this.send(worker.id, 'home'), engine.config.townOrigin ? '' : 'go'));
       }
       const t = document.createElement('p'); t.textContent = engine.config.townOrigin ? 'Tekerlekle iyice yakınlaşın ya da "Sokakta gez"e tıklayın: işçiyi WASD ile tüm şehirde kontrol edin.' : 'Bir dükkâna, kahveye, eve ya da sahaya sağ tıklayın: işçi oraya girer.'; this.card.append(r, t);
+      return;
+    }
+    if (soldier) {
+      const spec = getUnitVisualSpec(soldier.type);
+      const icon = soldier.type === 'monk' ? '⛑️' : spec.kind === 'mounted' ? '🐎' : '🪖';
+      head(`${icon} ${spec.displayName}`);
+      const r = document.createElement('div'); r.className = 'visit-row';
+      r.append(this.button('🎯 FPS Kontrol Et (Z)', () => { void this.enterCity(soldier.x, soldier.y, soldier.id, true); }, 'go'));
+      const t = document.createElement('p');
+      t.textContent = 'Birinci şahıs (FPS) görünümünde doğrudan nişan alın, ateş edin ve savaşın. Tab ile diğer askerlere geçebilirsiniz.';
+      this.card.append(r, t);
     }
   }
 

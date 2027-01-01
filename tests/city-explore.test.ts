@@ -17,10 +17,12 @@ import {
   isInsideCityTiles,
   tileToCity,
 } from '../src/inside/cityMath';
-import { districtName } from '../src/inside/CityLive';
-import { buildCombatPerson, getUnitVisualSpec, projectilePose3D } from '../src/inside/combatProfiles';
+import { districtName, isControllableFriendlyUnit, isFriendlySoldierUnit } from '../src/inside/CityLive';
+import { buildCombatPerson, getUnitVisualSpec, playerColorNum, projectilePose3D } from '../src/inside/combatProfiles';
+import { buildViewmodelTransform } from '../src/inside/CombatRenderer';
 import { MOTIONS, type MotionName } from '../src/inside/Motions';
-import { readRest, Skeleton } from '../src/inside/Skeleton';
+import { BONES, readRest, Skeleton } from '../src/inside/Skeleton';
+import { makeUniform, STRIDE } from '../src/inside/UniformMesh';
 
 const config: MatchConfig = {
   seed: 2026,
@@ -242,11 +244,70 @@ describe('3D continuous city exploration', () => {
     }
   });
 
-  it('evaluates all procedural combat, riding, flinch, and death IK motions without NaNs', () => {
+  function loadSoldierRest() {
     const raw = gunzipSync(readFileSync('public/assets/inside/people.bin.gz'));
     const hLen = new DataView(raw.buffer, raw.byteOffset).getUint32(0, true);
     const head = JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + hLen))) as { rest: { man: number[] } };
-    const rest = readRest(head.rest.man);
+    return readRest(head.rest.man);
+  }
+
+  it('fits team-colored FPS uniforms to the soldier skeleton at both distances', () => {
+    const { players } = new GameEngine(config);
+    const rest = loadSoldierRest();
+    const checked = new Set<string>();
+    for (const owner of [players[0], players[1], { ...players[1], civ: 'saracens' as const }]) {
+      for (const type of Object.keys(UNITS) as UnitTypeId[]) {
+        const unit = { id: 42, ownerId: owner.id, type, kills: 0 } as UnitEntity;
+        const { look } = buildCombatPerson(unit, owner);
+        const { kind } = getUnitVisualSpec(type, owner.civ);
+        if (type === 'villager' || type === 'civilian' || kind === 'cart' || kind === 'siege') {
+          expect(look.uniform).toBeUndefined();
+          continue;
+        }
+        const kit = look.uniform!;
+        expect(kit, type).toBeDefined();
+        expect(Boolean(kit.mounted)).toBe(kind === 'mounted');
+        expect(look.extra?.color).toBe(playerColorNum(owner, unit.ownerId));
+        expect(['m_shirt', 'm_tee']).toContain(look.outfit);
+        const key = JSON.stringify(kit);
+        if (checked.has(key)) continue;
+        checked.add(key);
+        for (const distant of [false, true]) {
+          const { vertices, indices } = makeUniform(kit, rest, distant);
+          expect(vertices.length % STRIDE).toBe(0);
+          expect(indices.length).toBeGreaterThan(0);
+          expect(indices.length % 3).toBe(0);
+          expect(indices.every(i => i < vertices.length / STRIDE)).toBe(true);
+          let teamDye = false;
+          for (let i = 0; i < vertices.length; i += STRIDE) {
+            if (vertices[i + 6] === 12) teamDye = true;
+            if (vertices[i + 16] >= BONES || vertices[i + 17] >= BONES ||
+                vertices[i + 20] + vertices[i + 21] !== 255) throw new Error('Invalid skin weights for ' + key);
+          }
+          expect(teamDye, key).toBe(true);
+        }
+      }
+    }
+  });
+
+  it('matches FPS clothing to the strategy unit and its civilization', () => {
+    const { players } = new GameEngine(config);
+    const outfit = (type: UnitTypeId, civ: 'britons' | 'saracens' | 'turkiye') =>
+      buildCombatPerson({ type, id: 42, ownerId: 0, kills: 0 } as UnitEntity, { ...players[0], civ }).look.uniform;
+    expect(outfit('champion', 'britons')).toMatchObject({ cut: 'plate', helm: 'armet_plumed' });
+    expect(outfit('champion', 'saracens')).toMatchObject({ cut: 'lamellar', helm: 'turban_aigrette', disc: true });
+    expect(getUnitVisualSpec('champion', 'saracens').weaponR).toBe('scimitar');
+    expect(outfit('archer', 'britons')?.helm).toBe('hood_yeoman');
+    expect(outfit('archer', 'saracens')?.helm).toBe('desert_hood');
+    expect(outfit('piyade', 'turkiye')).toMatchObject({ cut: 'fatigues', helm: 'kevlar_helmet', bandolier: false });
+    expect(outfit('makineli_tufekci', 'turkiye')?.bandolier).toBe(true);
+    expect(outfit('tokatci', 'turkiye')?.cut).toBe('tokatci');
+    expect(outfit('poyraz_alp', 'turkiye')).toMatchObject({ cut: 'alp', mounted: true });
+    expect(outfit('poyraz_alp_foot', 'turkiye')).toMatchObject({ cut: 'alp', mounted: false });
+  });
+
+  it('evaluates all procedural combat, riding, flinch, and death IK motions without NaNs', () => {
+    const rest = loadSoldierRest();
     const skel = new Skeleton(rest, 1.0, 1.0);
     const pose = new Float32Array(80);
 
@@ -305,5 +366,127 @@ describe('3D continuous city exploration', () => {
     const bulletMid = projectilePose3D(makeProj('bullet', 0.5, 0.2), origin, header.stream);
     const rockMid = projectilePose3D(makeProj('trebuchet_rock', 0.5, 4.0), origin, header.stream, 4.6);
     expect(rockMid.z).toBeGreaterThan(bulletMid.z + 6);
+  });
+
+  it('classifies controllable friendly soldiers/villagers and produces right-handed 1st-person viewmodel transforms', () => {
+    const engine = new GameEngine({ ...config, peaceful: false });
+    const piyade = engine.spawnUnit(0, 'piyade', 50, 50)!;
+    const knight = engine.spawnUnit(0, 'knight', 52, 50)!;
+    const villager = engine.spawnUnit(0, 'villager', 54, 50)!;
+    const ram = engine.spawnUnit(0, 'battering_ram', 56, 50)!;
+    const enemy = engine.spawnUnit(1, 'archer', 58, 50)!;
+
+    expect(isControllableFriendlyUnit(piyade, 0)).toBe(true);
+    expect(isFriendlySoldierUnit(piyade, 0)).toBe(true);
+    expect(isControllableFriendlyUnit(knight, 0)).toBe(true);
+    expect(isFriendlySoldierUnit(knight, 0)).toBe(true);
+    expect(isControllableFriendlyUnit(villager, 0)).toBe(true);
+    expect(isFriendlySoldierUnit(villager, 0)).toBe(false);
+    expect(isControllableFriendlyUnit(ram, 0)).toBe(false);
+    expect(isControllableFriendlyUnit(enemy, 0)).toBe(false);
+
+    // 1st-person camera-space viewmodel matrix should be strictly right-handed (positive det) & finite
+    const m = buildViewmodelTransform([10, 20, 1.7], [1, 0, 0], [0, -1, 0], [0, 0, 1], 0.42, 0.2, -0.2, 0.1, 0.05, 0, 0.8);
+    for (let i = 0; i < 16; i++) expect(Number.isFinite(m[i])).toBe(true);
+    const det =
+      m[0] * (m[5] * m[10] - m[6] * m[9]) -
+      m[4] * (m[1] * m[10] - m[2] * m[9]) +
+      m[8] * (m[1] * m[6] - m[2] * m[5]);
+    expect(det).toBeCloseTo(0.8 ** 3, 4);
+  });
+
+  it('pauses autonomous AI for directControlUnitId while ticking cooldowns and executes player-aimed ranged shots', () => {
+    const engine = new GameEngine({ ...config, peaceful: false });
+    const piyade = engine.spawnUnit(0, 'piyade', 60, 60)!;
+    const enemy = engine.spawnUnit(1, 'militia', 64, 60)!;
+    enemy.hp = 8; // Single Post-Imperial piyade bullet deals ~10 net pierce damage
+
+    // Under direct FPS control, stepping engine should NOT autonomously fire at the adjacent enemy
+    engine.directControlUnitId = piyade.id;
+    piyade.attackCooldown = 0.2;
+    for (let i = 0; i < 10; i++) engine.step();
+    expect(piyade.attackCooldown).toBe(0);
+    expect(piyade.attackCount ?? 0).toBe(0);
+
+    // Player aims and pulls trigger directly at the enemy!
+    engine.drainSoundEvents();
+    const shot = engine.performDirectFpsAttack(piyade.id, enemy.x, enemy.y, enemy.id, 'unit');
+    expect(shot.fired).toBe(true);
+    expect(shot.kind).toBe('ranged');
+    expect(shot.targetId).toBe(enemy.id);
+    expect(piyade.attackCooldown).toBeGreaterThan(0);
+
+    // Second pull immediately while on cooldown is rejected cleanly
+    const blocked = engine.performDirectFpsAttack(piyade.id, enemy.x, enemy.y, enemy.id, 'unit');
+    expect(blocked.fired).toBe(false);
+
+    // A genuine bullet projectile was spawned and kills the enemy when the sim advances!
+    const myProjs = [...engine.projectiles.values()].filter((p) => p.sourceId === piyade.id);
+    expect(myProjs.length).toBe(1);
+    expect(myProjs[0].type).toBe('bullet');
+    const sounds = engine.drainSoundEvents();
+    expect(sounds.some((s) => s.sound === 'rifle_fire')).toBe(true);
+
+    for (let i = 0; i < 20; i++) engine.step();
+    expect(engine.units.has(enemy.id)).toBe(false);
+    expect(piyade.kills).toBe(1);
+
+    // Hero Poyraz Alp fires his iconic 3-arrow fan volley on direct FPS fire!
+    const hero = engine.spawnUnit(0, 'poyraz_alp', 60, 64)!;
+    const target2 = engine.spawnUnit(1, 'knight', 66, 64)!;
+    const volley = engine.performDirectFpsAttack(hero.id, target2.x, target2.y, target2.id, 'unit');
+    expect(volley.fired).toBe(true);
+    expect(volley.kind).toBe('ranged');
+    const heroArrows = [...engine.projectiles.values()].filter((p) => p.sourceId === hero.id);
+    expect(heroArrows.length).toBe(3);
+  });
+
+  it('executes direct FPS melee strikes (units & buildings), awards kill credit, and allows monk direct healing', () => {
+    const engine = new GameEngine({ ...config, peaceful: false });
+    const knight = engine.spawnUnit(0, 'knight', 70, 70)!;
+    const enemy = engine.spawnUnit(1, 'archer', 71.2, 70)!;
+    enemy.hp = 10;
+
+    engine.directControlUnitId = knight.id;
+    const hit = engine.performDirectFpsAttack(knight.id, enemy.x, enemy.y, enemy.id, 'unit');
+    expect(hit.fired).toBe(true);
+    expect(hit.kind).toBe('melee');
+    expect(hit.hit).toBe(true);
+    expect(hit.killed).toBe(true);
+    expect(hit.damage).toBeGreaterThan(0);
+    expect(knight.kills).toBe(1);
+    expect(engine.units.has(enemy.id)).toBe(false);
+
+    // Direct melee strike against a hostile building deals real structural damage
+    const enemyBldg = [...engine.buildings.values()].find((b) => b.ownerId === 1)!;
+    expect(enemyBldg).toBeDefined();
+    knight.attackCooldown = 0;
+    knight.x = enemyBldg.tileX - 0.6;
+    knight.y = enemyBldg.tileY + enemyBldg.sizeY * 0.5;
+    const bHpBefore = enemyBldg.hp;
+    const bHit = engine.performDirectFpsAttack(
+      knight.id,
+      enemyBldg.tileX + enemyBldg.size * 0.5,
+      enemyBldg.tileY + enemyBldg.sizeY * 0.5,
+      enemyBldg.id,
+      'building',
+    );
+    expect(bHit.fired).toBe(true);
+    expect(bHit.hit).toBe(true);
+    expect(enemyBldg.hp).toBeLessThan(bHpBefore);
+
+    // Direct Monk heal restores HP on an injured friendly soldier
+    const monk = engine.spawnUnit(0, 'monk', 74, 70)!;
+    const wounded = engine.spawnUnit(0, 'man_at_arms', 76, 70)!;
+    wounded.hp = 20;
+    const heal = engine.performDirectFpsAttack(monk.id, wounded.x, wounded.y, wounded.id, 'unit');
+    expect(heal.fired).toBe(true);
+    expect(heal.kind).toBe('heal');
+    expect(heal.hit).toBe(true);
+    expect(wounded.hp).toBeGreaterThan(20);
+
+    // Killing the directly controlled unit automatically clears directControlUnitId
+    engine.killUnit(knight.id, 1);
+    expect(engine.directControlUnitId).toBeNull();
   });
 });
